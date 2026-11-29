@@ -29,3 +29,22 @@ audio:
     max_clipped_fraction: 0.01    # heavy clipping
     min_level_range_db: null      # crude noise proxy (p90 - p10 of frame loudness); choose after quality-report
     min_voiced_ratio: null        # clips with almost no voiced speech; choose after quality-report
+transcribe:
+  model_size: small.en
+  language: en
+  device: auto                  # auto | cuda | cpu
+  compute_type: float16         # forced to int8 on CPU
+  batch_size: 16
+  beam_size: 5
+  condition_on_previous_text: false
+  no_speech_threshold: 0.6
+  initial_prompt: null
+  align_model: null             # null = default wav2vec2 model for the language
+  cache_dir: data/processed/transcripts
+
+text_encoder:
+  model_name: microsoft/deberta-v3-base
+  max_len: 56
+
+export:
+  text_dir: data/processed/text

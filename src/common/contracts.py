@@ -32,7 +32,7 @@ def verify_text_tensors(text_feats: torch.Tensor, alignment_indices: torch.Tenso
     # 4. Temporal Logic Constraints
     assert (alignment_indices >= 0).all(), "Frame indices cannot be negative"
     assert (alignment_indices[:, 0] <= alignment_indices[:, 1]).all(), "Start frames cannot occur after end frames"
-
+    assert (alignment_indices < TARGET_T).all(), f"Frame indices must be < T={TARGET_T}"
 
 
 def check_audio_sample(d: dict):
@@ -84,3 +84,4 @@ def verify_absent_audio_tensors(audio_feats: torch.Tensor):
         f"Expected {(TARGET_T, D_AUD)}, got {tuple(audio_feats.shape)}"
     assert audio_feats.dtype == torch.float32, f"audio_feats must be torch.float32, got {audio_feats.dtype}"
     assert (audio_feats == 0).all(), "audio_present is False, so audio_feats must be exactly zero"
+    
