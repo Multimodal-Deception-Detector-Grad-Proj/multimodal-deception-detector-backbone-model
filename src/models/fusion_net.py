@@ -1,12 +1,94 @@
 from dataclasses import dataclass
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
 import torch
 import torch.nn as nn
+import yaml
 
+from src.common.constants import D_AUD, D_TXT, D_VIS
 from .encoders import TemporalEncoderBank
 from .modality_dropout import ModalityDropoutAndGate
 from .span_interaction import SpanInteraction
 from .conflict_heads import ConflictHead, ConflictOutput
+
+
+DEFAULT_FUSION_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "train_fusion.yaml"
+
+_FUSION_MODEL_KEYS = {
+    "d_vis",
+    "d_aud",
+    "d_txt",
+    "d_model",
+    "conv_kernel_size",
+    "p_drop",
+    "use_softmax_gate",
+    "use_interaction",
+    "k_padding",
+    "use_span_qkv",
+    "use_attentive_pool",
+    "classifier_dropout",
+    "conflict_d_share",
+    "conflict_temperature",
+    "conflict_min_shift",
+    "conflict_detach_inputs",
+    "conflict_validated",
+}
+
+
+def load_fusion_config(config_or_path: Union[str, Path, Dict[str, Any], None] = None) -> Dict[str, Any]:
+    """Load a YAML fusion config file or return an already-parsed config dict."""
+    if isinstance(config_or_path, dict):
+        return config_or_path
+    path = Path(config_or_path) if config_or_path is not None else DEFAULT_FUSION_CONFIG
+    if not path.exists():
+        raise FileNotFoundError(f"Fusion config file not found: {path}")
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(cfg).__name__}")
+    return cfg
+
+
+def fusion_model_kwargs(config_or_path: Union[str, Path, Dict[str, Any], None] = None) -> Dict[str, Any]:
+    """Validate and extract MultimodalFusionNet constructor arguments from a YAML config."""
+    cfg = load_fusion_config(config_or_path)
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict):
+        raise KeyError("Fusion config has no 'model' section")
+
+    unknown = set(model_cfg) - _FUSION_MODEL_KEYS
+    if unknown:
+        raise ValueError(f"Unknown model settings {sorted(unknown)}; allowed: {sorted(_FUSION_MODEL_KEYS)}")
+
+    data_cfg = cfg.get("data", {}) if isinstance(cfg.get("data"), dict) else {}
+    kwargs: Dict[str, Any] = {
+        "d_vis": model_cfg.get("d_vis", data_cfg.get("d_vis", D_VIS)),
+        "d_aud": model_cfg.get("d_aud", data_cfg.get("d_aud", D_AUD)),
+        "d_txt": model_cfg.get("d_txt", data_cfg.get("d_txt", D_TXT)),
+    }
+    for key in _FUSION_MODEL_KEYS - {"d_vis", "d_aud", "d_txt"}:
+        if key in model_cfg:
+            kwargs[key] = model_cfg[key]
+
+    for dim_key in ("d_vis", "d_aud", "d_txt"):
+        val = kwargs[dim_key]
+        if isinstance(val, bool) or not (isinstance(val, int) and val > 0):
+            raise ValueError(f"model.{dim_key} must be a positive integer, got {val!r}")
+
+    d_model = kwargs.get("d_model", 128)
+    if isinstance(d_model, bool) or not (isinstance(d_model, int) and d_model >= 2):
+        raise ValueError(f"model.d_model must be an integer >= 2, got {d_model!r}")
+
+    conv_k = kwargs.get("conv_kernel_size", 3)
+    if isinstance(conv_k, bool) or not (isinstance(conv_k, int) and conv_k > 0 and conv_k % 2 == 1):
+        raise ValueError(f"model.conv_kernel_size must be a positive odd integer, got {conv_k!r}")
+
+    for prob_key in ("p_drop", "classifier_dropout"):
+        if prob_key in kwargs:
+            val = kwargs[prob_key]
+            if isinstance(val, bool) or not (isinstance(val, (int, float)) and 0.0 <= val < 1.0):
+                raise ValueError(f"model.{prob_key} must be in [0, 1), got {val!r}")
+
+    return kwargs
 
 
 @dataclass
@@ -111,6 +193,16 @@ class MultimodalFusionNet(nn.Module):
             detach_inputs=conflict_detach_inputs,
             validated=conflict_validated,
         )
+
+    @classmethod
+    def from_config(
+        cls,
+        config_or_path: Union[str, Path, Dict[str, Any], None] = None,
+        **overrides: Any,
+    ) -> "MultimodalFusionNet":
+        """Build MultimodalFusionNet from a YAML config file or parsed config dict."""
+        kwargs = {**fusion_model_kwargs(config_or_path), **overrides}
+        return cls(**kwargs)
 
     def forward(self, batch) -> FusionNetOutput:
         """

@@ -5,11 +5,14 @@ bottom, so existing imports (`from ... import EDAConfig` / `TrainConfig`) keep w
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple, Union
 
 import torch
+import yaml
 
 
 @dataclass
@@ -50,6 +53,10 @@ class VisualConfig:
     scene_cache_dir: Optional[str] = None       # None -> <data_dir>/scene_cache_v2
     feature_cache_dir: Optional[str] = None     # None -> <data_dir>/feature_cache
     quality_report_path: Optional[str] = None   # None -> <data_dir>/openface_quality_report.csv
+    # Optional fusion hand-off. When both are set, train_visual exports the
+    # extracted tensors as <clip_id>.pt files expected by train_fusion.
+    fusion_export_dir: Optional[str] = None
+    splits_csv: Optional[str] = None
 
     # ------------------------------------------------------------------ training: data
     use_quality_gate: bool = False              # drop videos with any scene failing the Stage-3 gate
@@ -92,6 +99,37 @@ class VisualConfig:
         self.feature_cache_dir = self.feature_cache_dir or os.path.join(d, "feature_cache")
         self.quality_report_path = self.quality_report_path or os.path.join(
             d, "openface_quality_report.csv")
+
+    @classmethod
+    def from_yaml(
+        cls,
+        config_or_path: Union[str, Path, Dict[str, Any], None] = "configs/base_config.yaml",
+        **overrides: Any,
+    ) -> "VisualConfig":
+        """Build VisualConfig from the `visual:` section of a YAML config."""
+        if isinstance(config_or_path, dict):
+            raw = config_or_path
+        else:
+            path = Path(config_or_path or "configs/base_config.yaml")
+            if not path.exists():
+                raise FileNotFoundError(f"Config file not found: {path}")
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+        section = raw.get("visual")
+        if not isinstance(section, dict):
+            raise KeyError("Config has no 'visual' section")
+
+        valid_fields = {f.name for f in dataclasses.fields(cls)}
+        merged = {**section, **overrides}
+        unknown = set(merged) - valid_fields
+        if unknown:
+            raise ValueError(f"Unknown visual config settings {sorted(unknown)}")
+
+        for tuple_key in ("hf_folders", "include_prefixes", "exclude_prefixes"):
+            if isinstance(merged.get(tuple_key), list):
+                merged[tuple_key] = tuple(merged[tuple_key])
+
+        return cls(**merged)
 
 
 # Backward-compatible names: both point at the same class.

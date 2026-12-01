@@ -10,7 +10,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from .config import TrainConfig
+from src.common.visual_config import TrainConfig
 from .dataset import SequenceData, Standardizer, VisualSequenceDataset
 from .evaluator import Evaluator
 from .model import RNNClassifier

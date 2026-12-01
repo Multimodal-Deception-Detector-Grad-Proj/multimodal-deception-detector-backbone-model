@@ -48,3 +48,54 @@ text_encoder:
 
 export:
   text_dir: data/processed/text
+
+text:
+  data_dir: data/processed/text
+  splits_csv: data/splits/subject_isolated_splits.csv
+  checkpoint_dir: checkpoints/text
+  outputs_dir: outputs/text
+  model:
+    d_in: 768
+    d_model: 128
+    dropout: 0.3
+  train:
+    epochs: 50
+    patience: 10
+    batch_size: 32
+    num_workers: 0
+    lr: 3.0e-4
+    weight_decay: 1.0e-2
+    grad_clip: 1.0
+    label_smoothing: 0.05
+    use_pos_weight: false
+    amp: true
+    device: auto
+    selection_metric: auc_roc
+    seeds: [42]
+
+visual:
+  data_dir: data
+  output_dir: outputs/visual_training
+  # Export manifest-keyed tensors for configs/train_fusion.yaml while running
+  # visual training. Set fusion_export_dir: null to disable this hand-off.
+  fusion_export_dir: data/processed/visual
+  splits_csv: data/splits/subject_isolated_splits.csv
+  target_t: 200
+  use_quality_gate: false
+  use_mask: true
+  rnn_type: gru
+  hidden_dim: 64
+  num_layers: 1
+  bidirectional: false
+  dropout: 0.3
+  pooling: attention
+  batch_size: 32
+  lr: 1.0e-3
+  weight_decay: 1.0e-2
+  epochs: 100
+  patience: 14
+  grad_clip: 1.0
+  class_weighted_loss: true
+  noise_std: 0.05
+  feature_dropout: 0.1
+  seed: 42
