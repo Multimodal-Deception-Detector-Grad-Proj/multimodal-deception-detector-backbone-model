@@ -255,5 +255,10 @@ wandb/
 runs/
 *.log
 models/
+# Source modules are not experiment artifacts. Keep new fusion components
+# under src/models trackable while retaining the broad artifact rule above.
+!src/models/
+!src/models/encoders/
+!src/models/encoders/projector.py
 
 outputs/*

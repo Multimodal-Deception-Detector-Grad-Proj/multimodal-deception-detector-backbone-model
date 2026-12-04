@@ -1,5 +1,23 @@
 # Multimodal Deception Detector Architecture
 
+## Current trainable modality path
+
+AudioCNN and the visual GRU are trainable submodules of the fusion model. The
+multimodal loss therefore updates them jointly with the gate, interaction, and
+classifier layers. Their standalone binary classifier heads are excluded.
+
+```text
+audio features  -> AudioCNN sequence (B, T, d_hidden)  -> [projector OR TCN] -> (B, T, D)
+visual features -> visual GRU sequence (B, T, d_gru)   -> [projector OR TCN] -> (B, T, D)
+text embeddings -> fixed DeBERTa sequence (B, L, 768) -> [projector OR TCN] -> (B, L, D)
+```
+
+`model.post_backbone_encoder` in `configs/train_fusion.yaml` selects one
+adapter independently for audio, visual, and text. `projector` is the default
+and only changes feature width; `temporal_conv` is the optional extra temporal
+refinement experiment. Audio temporal fusion uses AudioCNN's per-frame sequence,
+not its pooled `d_latent` vector.
+
 Simplified multi-modal architecture
 ```mermaid
 flowchart LR
@@ -48,9 +66,9 @@ flowchart TD
     %% ==========================================
     subgraph Block2_3["Blocks 2 & 3: TemporalEncoderBank & Masked3DPooling"]
         direction TB
-        V_Enc["TemporalConvEncoder (Visual)<br/>Conv1d (d=1, k=3) -> Conv1d (d=2, k=3) + LN<br/>-> H_v: (B, T, D)"]
-        A_Enc["TemporalConvEncoder (Audio)<br/>Conv1d (d=1, k=3) -> Conv1d (d=2, k=3) + LN<br/>-> H_a: (B, T, D)"]
-        T_Enc["TextEncoder (Linguistic)<br/>Linear(D_txt, D) + GELU + LN<br/>-> H_t: (B, L, D)"]
+        V_Enc["Visual GRU -> projector OR TemporalConvEncoder<br/>-> H_v: (B, T, D)"]
+        A_Enc["AudioCNN sequence -> projector OR TemporalConvEncoder<br/>-> H_a: (B, T, D)"]
+        T_Enc["Fixed DeBERTa embeddings -> projector OR TemporalConvEncoder<br/>-> H_t: (B, L, D)"]
 
         Pool_V["Masked3DPooling (Visual)<br/>[Mean; Std; Max] -> Linear(3D -> D) + LN<br/>-> P_v_raw: (B, D)"]
         Pool_A["Masked3DPooling (Audio)<br/>[Mean; Std; Max] -> Linear(3D -> D) + LN<br/>-> P_a_raw: (B, D)"]
@@ -184,7 +202,7 @@ flowchart TD
 
 | Block | Component | Input | Output | Purpose & Role |
 | :--- | :--- | :--- | :--- | :--- |
-| **Blocks 2 & 3** | `TemporalEncoderBank` & `Masked3DPooling` | `(B, T, D_vis)`, `(B, T, D_aud)`, `(B, L, D_txt)` | `H_m: (B, T/L, D)`, `P_m_raw: (B, D)` | Extracts continuous temporal representations via dilated 1D Convs and text projections, then creates NaN-safe pooled vectors `[Mean; Std; Max]` |
+| **Blocks 2 & 3** | `TemporalEncoderBank` & `Masked3DPooling` | `(B, T, D_vis)`, `(B, T, D_aud)`, `(B, L, D_txt)` | `H_m: (B, T/L, D)`, `P_m_raw: (B, D)` | Trains AudioCNN and visual GRU backbones jointly, then applies either a projector or optional temporal-convolution adapter before NaN-safe pooled vectors `[Mean; Std; Max]` |
 | **Block 4** | `ModalityDropoutAndGate` | `P_m_raw`, modality frame masks | `P: (B, D)`, `active_mask: (B, 3)`, `weights: (B, 3)` | Simulates missing modalities during training with guaranteed $\ge 1$ active modality, dynamically computing softmax or uniform weights |
 | **Block 5** | `SpanInteraction` | `H_v`, `H_a`, `H_t`, `alignment_indices` | `S: (B, D)` | Aligns facial AUs and acoustic pitch/energy to transcript word boundaries $[start - k, end + k]$, pools cross-modal features, and applies attentive sequence pooling |
 | **Block 6** | Residual Fusion Gate | $P \in \mathbb{R}^{B \times D}$, $S \in \mathbb{R}^{B \times D}$ | $Z \in \mathbb{R}^{B \times D}$ | Learns adaptive dynamic gate $g = \sigma(W_g [P; S] + b_g)$ and fuses representations: $Z = P + g \odot S$ (zero-initialized at step 0 so $Z = P$) |

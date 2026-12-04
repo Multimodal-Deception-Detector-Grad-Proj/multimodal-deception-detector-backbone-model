@@ -98,9 +98,29 @@ class FusionTrainer:
         self.use_amp = bool(train_cfg.get("amp", True)) and self.device.type == "cuda"
         self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
 
+        self.freeze_backbones_epochs = int(train_cfg.get("freeze_backbones_epochs", 0))
+        self.backbone_lr_scale = float(train_cfg.get("backbone_lr_scale", 1.0))
+        if self.freeze_backbones_epochs < 0:
+            raise ValueError("train.freeze_backbones_epochs must be >= 0")
+        if not 0.0 < self.backbone_lr_scale <= 1.0:
+            raise ValueError("train.backbone_lr_scale must be in (0, 1]")
+
+        self._load_backbone_checkpoints(train_cfg)
+        self.model.encoder_bank.set_backbones_trainable(self.freeze_backbones_epochs == 0)
+
+        lr = float(train_cfg.get("lr", 3e-4))
+        backbone_ids = {
+            id(parameter)
+            for module in self.model.encoder_bank.backbone_modules()
+            for parameter in module.parameters()
+        }
+        backbone_params = [p for p in self.model.parameters() if id(p) in backbone_ids]
+        other_params = [p for p in self.model.parameters() if id(p) not in backbone_ids]
         self.optimizer = torch.optim.AdamW(
-            self.model.parameters(),
-            lr=float(train_cfg.get("lr", 3e-4)),
+            [
+                {"params": other_params, "lr": lr},
+                {"params": backbone_params, "lr": lr * self.backbone_lr_scale},
+            ],
             weight_decay=float(train_cfg.get("weight_decay", 1e-2)),
         )
         self.scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
@@ -124,6 +144,39 @@ class FusionTrainer:
         self.best_score: float = -float("inf")
         self.best_val_report: Optional[EvaluationReport] = None
         self.history: List[Dict[str, Any]] = []
+
+    def _load_backbone_checkpoints(self, train_cfg: Dict[str, Any]) -> None:
+        """Load encoder-only weights from optional standalone checkpoints."""
+        audio_path = train_cfg.get("audio_checkpoint")
+        visual_path = train_cfg.get("visual_checkpoint")
+
+        if audio_path:
+            path = _resolve_out_path(audio_path, self.root)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            state = payload.get("model_state_dict", payload) if isinstance(payload, dict) else payload
+            encoder_state = {
+                key.removeprefix("encoder."): value
+                for key, value in state.items()
+                if key.startswith("encoder.")
+            }
+            if not encoder_state:
+                raise ValueError(f"Audio checkpoint {path} has no AudioClassifier encoder.* weights")
+            self.model.encoder_bank.audio_backbone.load_state_dict(encoder_state, strict=True)
+            logger.info("Loaded AudioCNN backbone from %s", path)
+
+        if visual_path:
+            path = _resolve_out_path(visual_path, self.root)
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            state = payload.get("model_state_dict", payload) if isinstance(payload, dict) else payload
+            encoder_state = {key: value for key, value in state.items() if not key.startswith("head.")}
+            result = self.model.encoder_bank.visual_backbone.load_state_dict(encoder_state, strict=False)
+            unexpected = [key for key in result.unexpected_keys if not key.startswith("head.")]
+            missing = [key for key in result.missing_keys if not key.startswith("head.")]
+            if unexpected or missing:
+                raise ValueError(
+                    f"Visual checkpoint {path} is incompatible; missing={missing}, unexpected={unexpected}"
+                )
+            logger.info("Loaded visual GRU backbone from %s", path)
 
     def train_epoch(self, loader: DataLoader) -> Dict[str, float]:
         self.model.train()
@@ -267,6 +320,9 @@ class FusionTrainer:
         self.best_val_report = None
 
         for epoch in range(1, self.epochs + 1):
+            if epoch == self.freeze_backbones_epochs + 1 and self.freeze_backbones_epochs > 0:
+                self.model.encoder_bank.set_backbones_trainable(True)
+                logger.info("Unfroze AudioCNN and visual GRU at epoch %d.", epoch)
             tr_losses = self.train_epoch(train_loader)
             va_losses, val_report, _ = self.evaluate(val_loader, tune_threshold=True, seed=seed)
 

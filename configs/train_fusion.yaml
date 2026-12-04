@@ -30,6 +30,27 @@ model:
   conflict_detach_inputs: true
   conflict_validated: false
 
+  # Train modality backbones jointly with the multimodal objective. Their
+  # standalone classifier heads are not part of fusion.
+  backbone:
+    audio: audiocnn
+    visual: gru
+    text: identity
+  backbone_config:
+    audio_config: configs/base_config.yaml
+    visual_config: configs/base_config.yaml
+
+  # Exactly one post-backbone adapter per modality. `projector` only maps to
+  # d_model; `temporal_conv` is an optional additional temporal experiment.
+  post_backbone_encoder:
+    audio: projector
+    visual: projector
+    text: projector
+  projector:
+    dropout: 0.1
+  temporal_conv:
+    kernel_size: 3
+
 loss:
   lambda_aux: 0.3
   lambda_conflict: 0.0
@@ -52,6 +73,12 @@ train:
   selection_metric: auc_roc           # auc_roc | macro_f1
   checkpoint_dir: checkpoints/fusion
   outputs_dir: outputs/fusion
+  # Optional transfer from standalone modality runs. null means random
+  # initialization. Loaded backbones are still jointly trainable by default.
+  audio_checkpoint: null
+  visual_checkpoint: null
+  freeze_backbones_epochs: 0
+  backbone_lr_scale: 0.1
 
 eval:
   aggregation_mode: prob_mean         # prob_mean | logit_mean
