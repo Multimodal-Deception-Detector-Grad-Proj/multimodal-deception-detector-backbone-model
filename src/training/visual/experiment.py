@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -35,11 +35,24 @@ class Experiment:
     def __init__(self, cfg: TrainConfig):
         self.cfg = cfg
 
-    def run(self, data: SequenceData, seed: int | None = None) -> ExperimentResult:
+    def run(
+        self,
+        data: SequenceData,
+        seed: int | None = None,
+        splits: Optional[Dict[str, np.ndarray]] = None,
+    ) -> ExperimentResult:
         cfg = dataclasses.replace(self.cfg, seed=self.cfg.seed if seed is None else seed)
         set_seed(cfg.seed)
 
-        splits = SpeakerSplitter(cfg.val_frac, cfg.test_frac, cfg.seed).split(data)
+        if splits is None:
+            splits = SpeakerSplitter(cfg.val_frac, cfg.test_frac, cfg.seed).split(data)
+        else:
+            expected = {"train", "val", "test"}
+            if set(splits) != expected:
+                raise ValueError(f"Explicit visual splits must be {sorted(expected)}")
+            assigned = np.concatenate([np.asarray(splits[name], dtype=int) for name in expected])
+            if len(assigned) != len(data) or len(np.unique(assigned)) != len(data):
+                raise ValueError("Explicit visual splits must assign every clip exactly once")
         split_summary = SpeakerSplitter.summary(data, splits)
         parts = {k: data.subset(v) for k, v in splits.items()}
 

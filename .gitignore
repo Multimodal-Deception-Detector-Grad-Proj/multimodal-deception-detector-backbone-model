@@ -228,6 +228,9 @@ __pycache__/
 venv/
 env/
 data/
+!data/
+!data/splits/
+!data/splits/subject_isolated_splits.csv
 # Data Folders (Ignore contents, keep folder structure via .gitkeep)
 data/raw/*
 !data/raw/.gitkeep

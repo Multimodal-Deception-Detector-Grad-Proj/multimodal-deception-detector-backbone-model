@@ -1,5 +1,7 @@
 audio:
+  manifest: data/splits/subject_isolated_splits.csv
   data_dir: data/processed/audio
+  raw_cache_dir: data/processed/audio_raw
   stats_path: configs/audio_normalization_stats.json
   checkpoint_dir: checkpoints
   predictions_dir: outputs
