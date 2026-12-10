@@ -34,7 +34,7 @@ def test_aligner_handles_none_timestamps(aligner):
 def test_aligner_empty_speech(aligner):
     out = aligner.align_clip([], clip_fps=30.0)
     assert out["input_ids"].shape == (L_TXT,)
-    assert out["text_mask"].sum().item() == 2  # Only [CLS] and [SEP] active
+    assert out["text_mask"].sum().item() == 0  # No-speech: all-False so Text is treated as missing
     
     
 def test_aligner_indices_within_T(aligner):
@@ -46,7 +46,7 @@ def test_aligner_indices_within_T(aligner):
 
 def test_aligner_drops_words_after_window(aligner):
     out = aligner.align_clip([{"word": "late", "start": 9.0, "end": 9.5}], clip_fps=25.0)
-    assert out["text_mask"].sum().item() == 2          # only CLS + SEP
+    assert out["text_mask"].sum().item() == 0          # all words dropped -> all-False mask
 
 
 def test_aligner_untimed_word_not_at_frame_zero(aligner):

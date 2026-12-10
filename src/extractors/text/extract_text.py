@@ -81,16 +81,21 @@ class TextFeatureExtractor:
         input_ids_batch = aligned["input_ids"].unsqueeze(0).to(self.device)
         text_mask_batch = aligned["text_mask"].unsqueeze(0).to(self.device)
 
-        # Run DeBERTa Model Forward Pass
-        outputs = self.encoder(
-            input_ids=input_ids_batch,
-            attention_mask=text_mask_batch,
-        )
-
-        # Extract last hidden state sequence [1, 56, 768] -> [56, 768] on CPU
-        text_feats = (
-            outputs.last_hidden_state.squeeze(0).cpu().to(torch.float32)
-        )
+        # If text_mask is all-False (no-speech clip), skip DeBERTa so softmax over
+        # fully-masked attention keys cannot produce NaNs.
+        if aligned["text_mask"].any():
+            outputs = self.encoder(
+                input_ids=input_ids_batch,
+                attention_mask=text_mask_batch,
+            )
+            text_feats = (
+                outputs.last_hidden_state.squeeze(0).cpu().to(torch.float32)
+            )
+        else:
+            text_feats = torch.zeros(
+                (self.aligner.max_len, self.encoder.config.hidden_size),
+                dtype=torch.float32,
+            )
 
         sample = {
             "input_ids": aligned["input_ids"],

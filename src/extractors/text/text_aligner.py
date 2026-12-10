@@ -37,6 +37,7 @@ class TokenAligner:
 
         token_ids.append(self.tokenizer.cls_token_id)
         frame_spans.append((0, 0))
+        has_words = False
 
         for seg in self._fill_missing_times(word_segments):
             if not seg["word"]:
@@ -53,6 +54,7 @@ class TokenAligner:
                 if len(token_ids) < self.max_len - 1:  # reserve slot for [SEP]
                     token_ids.append(sub_id)
                     frame_spans.append((start_frame, end_frame))
+                    has_words = True
                 else:
                     break
             if len(token_ids) >= self.max_len - 1:
@@ -66,7 +68,9 @@ class TokenAligner:
         pad_len = self.max_len - seq_len
         token_ids.extend([self.tokenizer.pad_token_id] * pad_len)
         frame_spans.extend([(0, 0)] * pad_len)
-        text_mask = [1] * seq_len + [0] * pad_len
+        # No-speech clips (no content tokens) must have all-False text_mask so
+        # ModalityDropoutAndGate / aux_head_t treat Text as naturally missing.
+        text_mask = ([1] * seq_len + [0] * pad_len) if has_words else ([0] * self.max_len)
 
         return {
             "input_ids": torch.tensor(token_ids, dtype=torch.long),
