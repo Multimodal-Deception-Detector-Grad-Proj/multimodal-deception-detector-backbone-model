@@ -60,10 +60,16 @@ class _Block(nn.Module):
 class AudioCNN(nn.Module):
     def __init__(self, d_in=D_AUD, d_hidden=128, d_latent=D_LATENT, p_drop=0.2, prosody_only=False):
         super().__init__()
+        self.d_in = d_in
         self.valid_idx = AUDIO_CHANNEL_INDEX["valid"]
         # `valid` is the mask, never an input. prosody_only drops the mel bins and keeps f0/voiced/loudness/hnr.
         extra = [AUDIO_CHANNEL_INDEX[c] for c in AUDIO_EXTRA_CHANNELS if c != "valid"]
-        idx = extra if prosody_only else [i for i in range(d_in) if i != self.valid_idx]
+        # Real extracted audio always has the standard 64-channel layout. The
+        # fallback keeps the fusion model testable with synthetic feature widths.
+        use_prosody = prosody_only and all(i < d_in for i in extra) and self.valid_idx < d_in
+        idx = extra if use_prosody else [i for i in range(d_in) if i != self.valid_idx]
+        if not idx:
+            raise ValueError("AudioCNN needs at least one non-mask input feature")
         self.register_buffer("input_idx", torch.tensor(idx), persistent=False)
         self.stem = nn.Conv1d(len(idx), d_hidden, 1)
         self.blocks = nn.ModuleList([
@@ -80,7 +86,7 @@ class AudioCNN(nn.Module):
         return cls(**{**audio_model_kwargs(path), **overrides})
 
     def forward(self, audio_feats):
-        assert audio_feats.ndim == 3 and audio_feats.shape[-1] == D_AUD, audio_feats.shape
+        assert audio_feats.ndim == 3 and audio_feats.shape[-1] == self.d_in, audio_feats.shape
         m = audio_feats[..., self.valid_idx].unsqueeze(1)                  # (B,1,T)
         x = audio_feats[..., self.input_idx].transpose(1, 2) * m           # (B,C_in,T)
         x = self.stem(x) * m

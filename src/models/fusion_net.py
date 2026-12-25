@@ -1,12 +1,183 @@
 from dataclasses import dataclass
-from typing import Dict, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional, Union
 import torch
 import torch.nn as nn
+import yaml
 
+from src.common.constants import D_AUD, D_TXT, D_VIS
 from .encoders import TemporalEncoderBank
 from .modality_dropout import ModalityDropoutAndGate
 from .span_interaction import SpanInteraction
 from .conflict_heads import ConflictHead, ConflictOutput
+
+
+DEFAULT_FUSION_CONFIG = Path(__file__).resolve().parents[2] / "configs" / "train_fusion.yaml"
+
+_FUSION_MODEL_KEYS = {
+    "d_vis",
+    "d_aud",
+    "d_txt",
+    "d_model",
+    "conv_kernel_size",
+    "p_drop",
+    "use_softmax_gate",
+    "use_interaction",
+    "k_padding",
+    "use_span_qkv",
+    "use_attentive_pool",
+    "classifier_dropout",
+    "conflict_d_share",
+    "conflict_temperature",
+    "conflict_min_shift",
+    "conflict_detach_inputs",
+    "conflict_validated",
+    "backbone",
+    "backbone_config",
+    "audio_backbone",
+    "visual_backbone",
+    "post_backbone_encoder",
+    "projector",
+    "temporal_conv",
+}
+
+
+def load_fusion_config(config_or_path: Union[str, Path, Dict[str, Any], None] = None) -> Dict[str, Any]:
+    """Load a YAML fusion config file or return an already-parsed config dict."""
+    if isinstance(config_or_path, dict):
+        return config_or_path
+    path = Path(config_or_path) if config_or_path is not None else DEFAULT_FUSION_CONFIG
+    if not path.exists():
+        raise FileNotFoundError(f"Fusion config file not found: {path}")
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict):
+        raise ValueError(f"Expected YAML mapping in {path}, got {type(cfg).__name__}")
+    return cfg
+
+
+def fusion_model_kwargs(config_or_path: Union[str, Path, Dict[str, Any], None] = None) -> Dict[str, Any]:
+    """Validate and extract MultimodalFusionNet constructor arguments from a YAML config."""
+    cfg = load_fusion_config(config_or_path)
+    model_cfg = cfg.get("model")
+    if not isinstance(model_cfg, dict):
+        raise KeyError("Fusion config has no 'model' section")
+
+    unknown = set(model_cfg) - _FUSION_MODEL_KEYS
+    if unknown:
+        raise ValueError(f"Unknown model settings {sorted(unknown)}; allowed: {sorted(_FUSION_MODEL_KEYS)}")
+
+    data_cfg = cfg.get("data", {}) if isinstance(cfg.get("data"), dict) else {}
+    kwargs: Dict[str, Any] = {
+        "d_vis": model_cfg.get("d_vis", data_cfg.get("d_vis", D_VIS)),
+        "d_aud": model_cfg.get("d_aud", data_cfg.get("d_aud", D_AUD)),
+        "d_txt": model_cfg.get("d_txt", data_cfg.get("d_txt", D_TXT)),
+    }
+    for key in _FUSION_MODEL_KEYS - {
+        "d_vis", "d_aud", "d_txt", "backbone", "backbone_config", "audio_backbone",
+        "visual_backbone", "post_backbone_encoder", "projector", "temporal_conv",
+    }:
+        if key in model_cfg:
+            kwargs[key] = model_cfg[key]
+
+    for dim_key in ("d_vis", "d_aud", "d_txt"):
+        val = kwargs[dim_key]
+        if isinstance(val, bool) or not (isinstance(val, int) and val > 0):
+            raise ValueError(f"model.{dim_key} must be a positive integer, got {val!r}")
+
+    d_model = kwargs.get("d_model", 128)
+    if isinstance(d_model, bool) or not (isinstance(d_model, int) and d_model >= 2):
+        raise ValueError(f"model.d_model must be an integer >= 2, got {d_model!r}")
+
+    conv_k = kwargs.get("conv_kernel_size", 3)
+    if isinstance(conv_k, bool) or not (isinstance(conv_k, int) and conv_k > 0 and conv_k % 2 == 1):
+        raise ValueError(f"model.conv_kernel_size must be a positive odd integer, got {conv_k!r}")
+
+    for prob_key in ("p_drop", "classifier_dropout"):
+        if prob_key in kwargs:
+            val = kwargs[prob_key]
+            if isinstance(val, bool) or not (isinstance(val, (int, float)) and 0.0 <= val < 1.0):
+                raise ValueError(f"model.{prob_key} must be in [0, 1), got {val!r}")
+
+    backbone = model_cfg.get("backbone", {})
+    if backbone and (not isinstance(backbone, dict) or set(backbone) - {"audio", "visual", "text"}):
+        raise ValueError("model.backbone must contain only audio, visual, and text keys")
+    if isinstance(backbone, dict):
+        unsupported = {k: v for k, v in backbone.items() if v not in {"audiocnn", "gru", "identity"}}
+        if unsupported:
+            raise ValueError(f"Unsupported backbone choices: {unsupported}")
+        if backbone.get("audio", "audiocnn") != "audiocnn" or backbone.get("visual", "gru") != "gru":
+            raise ValueError("Fusion currently requires backbone.audio=audiocnn and backbone.visual=gru")
+
+    post = model_cfg.get("post_backbone_encoder", {})
+    if post and not isinstance(post, dict):
+        raise ValueError("model.post_backbone_encoder must be a mapping")
+    post = post or {}
+    if set(post) - {"audio", "visual", "text"}:
+        raise ValueError("model.post_backbone_encoder contains an unknown modality")
+    invalid_post = {k: v for k, v in post.items() if v not in {"projector", "temporal_conv"}}
+    if invalid_post:
+        raise ValueError(f"post_backbone_encoder values must be projector or temporal_conv, got {invalid_post}")
+    kwargs["post_backbone_encoder"] = post
+
+    projector = model_cfg.get("projector", {})
+    if projector and not isinstance(projector, dict):
+        raise ValueError("model.projector must be a mapping")
+    projector = projector or {}
+    if set(projector) - {"dropout"}:
+        raise ValueError("model.projector only supports dropout")
+    projector_dropout = projector.get("dropout", 0.0)
+    if not isinstance(projector_dropout, (int, float)) or not 0.0 <= projector_dropout < 1.0:
+        raise ValueError("model.projector.dropout must be in [0, 1)")
+    kwargs["projector_dropout"] = float(projector_dropout)
+
+    temporal_conv = model_cfg.get("temporal_conv", {})
+    if temporal_conv and not isinstance(temporal_conv, dict):
+        raise ValueError("model.temporal_conv must be a mapping")
+    temporal_conv = temporal_conv or {}
+    if set(temporal_conv) - {"kernel_size"}:
+        raise ValueError("model.temporal_conv only supports kernel_size")
+    temporal_kernel = temporal_conv.get("kernel_size", conv_k)
+    if not isinstance(temporal_kernel, int) or temporal_kernel <= 0 or temporal_kernel % 2 != 1:
+        raise ValueError("model.temporal_conv.kernel_size must be a positive odd integer")
+    kwargs["conv_kernel_size"] = temporal_kernel
+
+    audio_backbone = model_cfg.get("audio_backbone", {})
+    visual_backbone = model_cfg.get("visual_backbone", {})
+    backbone_config = model_cfg.get("backbone_config", {})
+    if backbone_config and not isinstance(backbone_config, dict):
+        raise ValueError("model.backbone_config must be a mapping")
+    if backbone_config:
+        allowed = {"audio_config", "visual_config"}
+        if set(backbone_config) - allowed:
+            raise ValueError("model.backbone_config only supports audio_config and visual_config")
+        config_paths = backbone_config
+        if "audio_config" in config_paths:
+            source = yaml.safe_load(Path(config_paths["audio_config"]).read_text(encoding="utf-8")) or {}
+            audio_section = source.get("audio", {}).get("model", {})
+            audio_backbone = {
+                "d_hidden": audio_section.get("d_hidden", 48),
+                "d_latent": audio_section.get("d_latent", 256),
+                "p_drop": audio_section.get("dropout", 0.4),
+                "prosody_only": audio_section.get("prosody_only", False),
+                **(audio_backbone or {}),
+            }
+        if "visual_config" in config_paths:
+            source = yaml.safe_load(Path(config_paths["visual_config"]).read_text(encoding="utf-8")) or {}
+            visual_section = source.get("visual", {})
+            visual_backbone = {
+                key: visual_section[key]
+                for key in ("hidden_dim", "num_layers", "rnn_type", "bidirectional", "dropout", "pooling")
+                if key in visual_section
+            } | (visual_backbone or {})
+
+    if audio_backbone and not isinstance(audio_backbone, dict):
+        raise ValueError("model.audio_backbone must be a mapping")
+    if visual_backbone and not isinstance(visual_backbone, dict):
+        raise ValueError("model.visual_backbone must be a mapping")
+    kwargs["audio_backbone"] = audio_backbone or {}
+    kwargs["visual_backbone"] = visual_backbone or {}
+
+    return kwargs
 
 
 @dataclass
@@ -54,6 +225,10 @@ class MultimodalFusionNet(nn.Module):
         conflict_min_shift: int = 30,
         conflict_detach_inputs: bool = True,
         conflict_validated: bool = False,
+        post_backbone_encoder: Optional[Dict[str, str]] = None,
+        projector_dropout: float = 0.0,
+        audio_backbone: Optional[Dict[str, Any]] = None,
+        visual_backbone: Optional[Dict[str, Any]] = None,
     ):
         super().__init__()
         assert d_model >= 2, "d_model must be at least 2 for D -> D/2 classifier bottleneck."
@@ -68,6 +243,10 @@ class MultimodalFusionNet(nn.Module):
             d_txt=d_txt,
             d_model=d_model,
             conv_kernel_size=conv_kernel_size,
+            post_backbone_encoder=post_backbone_encoder,
+            projector_dropout=projector_dropout,
+            audio_backbone=audio_backbone,
+            visual_backbone=visual_backbone,
         )
 
         # Block 4: Shared modality dropout and global gating
@@ -111,6 +290,16 @@ class MultimodalFusionNet(nn.Module):
             detach_inputs=conflict_detach_inputs,
             validated=conflict_validated,
         )
+
+    @classmethod
+    def from_config(
+        cls,
+        config_or_path: Union[str, Path, Dict[str, Any], None] = None,
+        **overrides: Any,
+    ) -> "MultimodalFusionNet":
+        """Build MultimodalFusionNet from a YAML config file or parsed config dict."""
+        kwargs = {**fusion_model_kwargs(config_or_path), **overrides}
+        return cls(**kwargs)
 
     def forward(self, batch) -> FusionNetOutput:
         """

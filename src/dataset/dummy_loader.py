@@ -21,6 +21,7 @@ class MultimodalBatch:
     alignment_indices: torch.LongTensor  # (B, L, 2) -> [start_idx, end_idx]
     label: torch.LongTensor              # (B,)
     subject_id: Optional[list] = None    # Metadata for zero-leakage evaluation
+    clip_id: Optional[list] = None       # Metadata for clip-level aggregation
 
     def to(self, device: torch.device):
         return MultimodalBatch(
@@ -33,6 +34,7 @@ class MultimodalBatch:
             alignment_indices=self.alignment_indices.to(device),
             label=self.label.to(device),
             subject_id=self.subject_id,
+            clip_id=self.clip_id,
         )
 
 class DummyMultimodalDataset(Dataset):
@@ -112,6 +114,7 @@ class DummyMultimodalDataset(Dataset):
 
 def collate_multimodal_batch(batch_list: list) -> MultimodalBatch:
     """Collates a list of sample dicts into a strongly-typed MultimodalBatch."""
+    has_clip_id = all("clip_id" in b for b in batch_list)
     return MultimodalBatch(
         visual_feats=torch.stack([b["visual_feats"] for b in batch_list]),
         visual_mask=torch.stack([b["visual_mask"] for b in batch_list]),
@@ -122,6 +125,7 @@ def collate_multimodal_batch(batch_list: list) -> MultimodalBatch:
         alignment_indices=torch.stack([b["alignment_indices"] for b in batch_list]),
         label=torch.stack([b["label"] for b in batch_list]),
         subject_id=[b["subject_id"] for b in batch_list],
+        clip_id=[b["clip_id"] for b in batch_list] if has_clip_id else None,
     )
 
 

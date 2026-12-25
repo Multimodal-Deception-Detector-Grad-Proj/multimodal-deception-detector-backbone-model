@@ -14,6 +14,7 @@ import torch
 import pandas as pd
 
 from . import constants as C
+from src.common.constants import TARGET_FPS
 from .emotion import DEFAULT_MODEL_ID, EmotionRecognizer
 from .faces import face_boxes
 from .openface import clean_openface, compute_validity, find_binary, run_openface
@@ -135,10 +136,30 @@ class VisualFeatureExtractor:
                 logger.warning("%s: no valid face tracks; OpenFace features are zero", video_path)
 
             cleaned = clean_openface(df, valid, self.scale_features)
-            rows = np.linspace(0, len(df) - 1, target_t).round().astype(int)
+
+            # Align onto the shared TARGET_FPS (25 fps) physical clock: t_i = i / TARGET_FPS.
+            # Trailing slots beyond the clip's duration are masked out (in_bounds = False).
+            if "timestamp" in df.columns:
+                ts = pd.to_numeric(df["timestamp"], errors="coerce").to_numpy(dtype=np.float64)
+                if not np.isfinite(ts).all():
+                    ts = np.arange(len(df), dtype=np.float64) / TARGET_FPS
+            else:
+                ts = np.arange(len(df), dtype=np.float64) / TARGET_FPS
+
+            target_times = np.arange(target_t, dtype=np.float64) / TARGET_FPS
+            max_ts = float(ts[-1]) if len(ts) else 0.0
+            in_bounds = target_times <= (max_ts + 1e-6)
+            rows = np.searchsorted(ts, target_times, side="left")
+            rows = np.clip(rows, 0, len(df) - 1)
+            # Pick whichever of rows[i] or rows[i]-1 is closer in time
+            prev_rows = np.clip(rows - 1, 0, len(df) - 1)
+            use_prev = np.abs(ts[prev_rows] - target_times) < np.abs(ts[rows] - target_times)
+            rows = np.where(use_prev, prev_rows, rows)
+
             of_feats = cleaned[rows]
-            valid_s = np.asarray(valid)[rows].astype(np.float32)
-            conf_s = np.clip(df["confidence"].to_numpy(np.float32)[rows], 0, 1)
+            of_feats[~in_bounds] = 0.0
+            valid_s = np.asarray(valid)[rows].astype(np.float32) * in_bounds.astype(np.float32)
+            conf_s = np.clip(df["confidence"].to_numpy(np.float32)[rows], 0, 1) * in_bounds.astype(np.float32)
             frame_idx = (
                 df["frame"].to_numpy(dtype=int)[rows] - 1 if "frame" in df
                 else rows.copy()
@@ -148,6 +169,7 @@ class VisualFeatureExtractor:
             boxes = boxes[rows] if self.crop_faces and boxes is not None else None
         else:
             logger.warning("%s: OpenFace returned no rows", video_path)
+            in_bounds = np.zeros(target_t, dtype=bool)
             of_feats = np.zeros((target_t, len(self.OPENFACE_COLS)), dtype=np.float32)
             # FIX: separate arrays (previously aliased via chained assignment).
             valid_s = np.zeros(target_t, dtype=np.float32)
@@ -174,6 +196,10 @@ class VisualFeatureExtractor:
         # Frame mask: valid face AND finite features. Computed BEFORE nan_to_num
         # so bad frames are flagged, not silently turned into zeros.
         mask = torch.from_numpy(valid_s > 0.5).unsqueeze(0)          # (1, T) bool
+        if not in_bounds.all():
+            out_of_bounds = torch.from_numpy(~in_bounds).unsqueeze(0)
+            features[:, out_of_bounds[0], :] = 0.0
+            mask = mask & ~out_of_bounds
         finite_frame = torch.isfinite(features).all(dim=-1)          # (1, T) bool
         if not finite_frame.all():
             logger.warning("%s: replacing non-finite features with zero", video_path)

@@ -228,6 +228,9 @@ __pycache__/
 venv/
 env/
 data/
+!data/
+!data/splits/
+!data/splits/subject_isolated_splits.csv
 # Data Folders (Ignore contents, keep folder structure via .gitkeep)
 data/raw/*
 !data/raw/.gitkeep
@@ -255,5 +258,10 @@ wandb/
 runs/
 *.log
 models/
+# Source modules are not experiment artifacts. Keep new fusion components
+# under src/models trackable while retaining the broad artifact rule above.
+!src/models/
+!src/models/encoders/
+!src/models/encoders/projector.py
 
 outputs/*

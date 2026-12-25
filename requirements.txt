@@ -1,16 +1,29 @@
+# Deep learning and pretrained models
 torch>=2.0.0
 torchvision
+torchaudio
 transformers>=4.40
 sentencepiece
 protobuf
+huggingface_hub
+
+# Audio and transcription
 whisperx
-opencv-python
+praat-parselmouth
+
+# Data processing, metrics, and configuration
 numpy
 pandas
-pillow
+scikit-learn
 pyyaml
+tqdm
+
+# Vision, visual EDA, and plotting
+opencv-python
+pillow
 matplotlib
 seaborn
-huggingface_hub
 scenedetect>=0.7.2
+
+# Tests
 pytest
