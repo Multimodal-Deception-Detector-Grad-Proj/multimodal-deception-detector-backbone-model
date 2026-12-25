@@ -7,18 +7,13 @@ import torch
 import yaml
 from tqdm import tqdm
 
-from src.extractors.text.extract_text import TextFeatureExtractor
+from src.extractors.text.extract_text import TextFeatureExtractor, parse_label
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[3]
 
 DEFAULT_SPLITS_CSV = "data/splits/subject_isolated_splits.csv"
 DEFAULT_OUT_DIR = "data/processed/text"
-
-
-def label_from_clip_id(clip_id: str) -> int:
-    """DOLOS clip names end in lie<N> or truth<N>. 1 = deceptive, 0 = truthful."""
-    return 1 if "lie" in clip_id.lower() else 0
 
 
 def resolve_media_path(relative_path: str) -> Path:
@@ -40,7 +35,7 @@ def export_clip(sample: dict, clip_id: str, label: int, split: str, out_dir: Pat
 
 
 def export_all(cfg: dict, splits_csv: Path, out_dir: Path, split: str = None, overwrite: bool = False) -> list:
-    df = pd.read_csv(splits_csv)
+    df = pd.read_csv(splits_csv, dtype={"label": str})
     if split:
         df = df[df["split"] == split]
     logger.info("Exporting %d clips to %s", len(df), out_dir)
@@ -57,8 +52,9 @@ def export_all(cfg: dict, splits_csv: Path, out_dir: Path, split: str = None, ov
             continue  # makes the run resumable
 
         try:
+            label = parse_label(clip_id, getattr(row, "label", None))
             sample = extractor.process_clip(clip_id, resolve_media_path(row.relative_path))
-            export_clip(sample, safe_id, label_from_clip_id(safe_id), row.split, out_dir)
+            export_clip(sample, safe_id, label, row.split, out_dir)
         except Exception as exc:
             logger.error("[%s] export failed: %s: %s", clip_id, type(exc).__name__, exc)
             failed.append({"clip_id": clip_id, "error": f"{type(exc).__name__}: {exc}"})

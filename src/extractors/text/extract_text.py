@@ -1,4 +1,6 @@
 import logging
+import math
+import re
 from pathlib import Path
 from typing import Dict, Union
 
@@ -11,6 +13,23 @@ from src.extractors.text.text_aligner import TokenAligner
 from src.extractors.text.transcribe import Transcriber
 
 logger = logging.getLogger(__name__)
+
+_LABEL_RE = re.compile(r"(?i)_(lie|deception|deceptive|truth|true)_?\d+$")
+_LIE_WORDS = ("lie", "deception", "deceptive")
+
+
+def parse_label(clip_id: str, value=None) -> int:
+    if value is not None and not (isinstance(value, float) and math.isnan(value)):
+        v = str(value).strip().lower()
+        if v in ("1", "lie", "deception", "deceptive"):
+            return 1
+        if v in ("0", "truth", "true", "truthful"):
+            return 0
+        raise ValueError(f"{clip_id}: unknown label {value!r}")
+    m = _LABEL_RE.search(re.sub(r"\s+", "", clip_id))
+    if not m:
+        raise ValueError(f"cannot parse a label from clip id {clip_id!r}")
+    return 1 if m.group(1).lower() in _LIE_WORDS else 0
 
 
 class TextFeatureExtractor:
