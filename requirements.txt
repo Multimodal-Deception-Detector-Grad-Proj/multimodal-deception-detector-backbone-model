@@ -25,5 +25,9 @@ matplotlib
 seaborn
 scenedetect>=0.7.2
 
+# Experiment tracking
+wandb
+weave
+
 # Tests
 pytest

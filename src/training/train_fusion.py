@@ -11,6 +11,7 @@ import copy
 import json
 import logging
 import math
+import os
 import random
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -20,6 +21,15 @@ import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
+
+from src.common.experiment_registry import (
+    DEFAULT_WANDB_ENTITY,
+    DEFAULT_WANDB_PROJECT,
+    build_resolved_config,
+    check_duplicate_wandb_run,
+    compute_config_hash,
+    sanitize_run_name,
+)
 
 from src.dataset.dummy_loader import MultimodalBatch
 from src.dataset.multimodal_dataset import MultimodalDataset, build_dataloaders, compute_pos_weight
@@ -311,6 +321,7 @@ class FusionTrainer:
         train_loader: DataLoader,
         val_loader: DataLoader,
         seed: int = 42,
+        wandb_run: Any = None,
     ) -> pd.DataFrame:
         bad_epochs = 0
         self.history = []
@@ -343,6 +354,30 @@ class FusionTrainer:
                 "val_threshold": val_report.threshold,
             }
             self.history.append(row)
+
+            if wandb_run is not None:
+                log_payload: Dict[str, Any] = {
+                    "epoch": epoch,
+                    "train/total_loss": tr_losses["total_loss"],
+                    "train/main_loss": tr_losses["main_loss"],
+                    "train/aux_visual": tr_losses["aux_visual"],
+                    "train/aux_audio": tr_losses["aux_audio"],
+                    "train/aux_text": tr_losses["aux_text"],
+                    "train/conflict_loss": tr_losses["conflict_loss"],
+                    "train/lr": float(self.optimizer.param_groups[0]["lr"]),
+                    "val/loss": va_losses["total_loss"],
+                    "val/auc_roc": val_report.auc_roc,
+                    "val/macro_f1": val_report.macro_f1,
+                    "val/fpr": val_report.fpr,
+                    "val/tpr": val_report.tpr,
+                    "val/ece": val_report.ece,
+                    "val/threshold": val_report.threshold,
+                }
+                if len(self.optimizer.param_groups) > 1:
+                    log_payload["train/backbone_lr"] = float(self.optimizer.param_groups[1]["lr"])
+                if "sync_gap" in va_losses:
+                    log_payload["val/sync_gap"] = va_losses["sync_gap"]
+                wandb_run.log(log_payload, step=epoch)
 
             if score > self.best_score:
                 self.best_score = score
@@ -408,6 +443,14 @@ def run_from_config(
     seed_override: Optional[int] = None,
     device_override: Optional[str] = None,
     root: Optional[Union[str, Path]] = None,
+    use_wandb: bool = False,
+    wandb_entity: str = DEFAULT_WANDB_ENTITY,
+    wandb_project: str = DEFAULT_WANDB_PROJECT,
+    round_name: Optional[str] = None,
+    owner: Optional[str] = None,
+    parent_hash: str = "root-baseline",
+    hypothesis: Optional[str] = None,
+    force_duplicate: bool = False,
 ) -> Dict[str, Any]:
     """Run full YAML-configured multimodal training (and optional frozen test evaluation)."""
     cfg = copy.deepcopy(load_fusion_config(config_or_path))
@@ -427,52 +470,111 @@ def run_from_config(
     run_test = bool(eval_test or eval_cfg.get("run_test", False))
     splits = ("train", "val", "test") if run_test else ("train", "val")
 
-    results: List[Dict[str, Any]] = []
+    resolved_cfg = build_resolved_config(config_or_path, root=root)
+    resolved_cfg.setdefault("train", {})["seeds"] = seeds
+    config_hash = compute_config_hash(resolved_cfg)
 
-    for seed in seeds:
-        cfg_seed = copy.deepcopy(cfg)
-        cfg_seed["train"]["seed"] = seed
-        set_seed(seed)
+    wandb_mode = os.getenv("WANDB_MODE", "online").strip().lower()
+    wandb_enabled = bool(use_wandb) and wandb_mode != "disabled"
+    wandb_mod: Any = None
+    wandb_run: Any = None
 
-        datasets, loaders = build_dataloaders(cfg_seed, splits=splits, root=root)
-        model = MultimodalFusionNet.from_config(cfg_seed)
-        criterion = build_criterion(cfg_seed, train_dataset=datasets["train"])
+    if wandb_enabled:
+        if not force_duplicate:
+            check_duplicate_wandb_run(config_hash, wandb_entity, wandb_project, allow_retry_failed=True)
+        import wandb as wandb_mod
 
-        trainer = FusionTrainer(cfg_seed, model=model, criterion=criterion, root=root)
-        history_df = trainer.fit(loaders["train"], loaders["val"], seed=seed)
-
-        val_losses, val_report, val_preds = trainer.evaluate(
-            loaders["val"], tune_threshold=True, seed=seed
+        config_stem = Path(config_or_path).stem if not isinstance(config_or_path, dict) else "dict"
+        name_parts = [p for p in (round_name, owner, config_stem, config_hash) if p]
+        run_name = sanitize_run_name("_".join(name_parts))
+        tags = ["rounds-0-1", f"parent:{parent_hash}"]
+        if round_name:
+            tags.append(round_name)
+        if owner:
+            tags.append(owner)
+        wandb_run = wandb_mod.init(
+            entity=wandb_entity,
+            project=wandb_project,
+            name=run_name,
+            group=round_name,
+            tags=tags,
+            config={
+                **resolved_cfg,
+                "config_hash": config_hash,
+                "parent_hash": parent_hash,
+                "hypothesis": hypothesis or "",
+                "owner": owner or "",
+            },
         )
-        val_preds.to_csv(trainer.outputs_dir / f"val_predictions_seed{seed}.csv", index=False)
 
-        seed_summary: Dict[str, Any] = {
-            "seed": seed,
-            "best_epoch": trainer.best_epoch,
-            "checkpoint": str(trainer.checkpoint_dir / f"fusion_seed{seed}.pt"),
-            "val_losses": val_losses,
-            "val_report": val_report.to_dict(),
-            "history_rows": len(history_df),
-        }
+    results: List[Dict[str, Any]] = []
+    try:
+        for seed in seeds:
+            cfg_seed = copy.deepcopy(cfg)
+            cfg_seed["train"]["seed"] = seed
+            set_seed(seed)
 
-        if run_test:
-            test_losses, test_report, test_preds = trainer.evaluate(
-                loaders["test"],
-                threshold=val_report.threshold,
-                run_bootstrap=True,
-                seed=seed,
+            datasets, loaders = build_dataloaders(cfg_seed, splits=splits, root=root)
+            model = MultimodalFusionNet.from_config(cfg_seed)
+            criterion = build_criterion(cfg_seed, train_dataset=datasets["train"])
+
+            trainer = FusionTrainer(cfg_seed, model=model, criterion=criterion, root=root)
+            history_df = trainer.fit(loaders["train"], loaders["val"], seed=seed, wandb_run=wandb_run)
+
+            val_losses, val_report, val_preds = trainer.evaluate(
+                loaders["val"], tune_threshold=True, seed=seed
             )
-            (trainer.outputs_dir / f"test_report_seed{seed}.json").write_text(
-                json.dumps(test_report.to_dict(), indent=2),
-                encoding="utf-8",
-            )
-            test_preds.to_csv(trainer.outputs_dir / f"test_predictions_seed{seed}.csv", index=False)
-            seed_summary["test_losses"] = test_losses
-            seed_summary["test_report"] = test_report.to_dict()
+            val_preds.to_csv(trainer.outputs_dir / f"val_predictions_seed{seed}.csv", index=False)
 
-        results.append(seed_summary)
+            ckpt_path = str(trainer.checkpoint_dir / f"fusion_seed{seed}.pt")
+            seed_summary: Dict[str, Any] = {
+                "seed": seed,
+                "best_epoch": trainer.best_epoch,
+                "checkpoint": ckpt_path,
+                "val_losses": val_losses,
+                "val_report": val_report.to_dict(),
+                "history_rows": len(history_df),
+            }
 
-    return {"seeds": results}
+            if wandb_run is not None:
+                wandb_run.summary.update(
+                    {
+                        "best_epoch": trainer.best_epoch,
+                        "best_selection_metric": trainer.best_score,
+                        "selection_metric_name": trainer.selection_metric,
+                        "best_val_auc_roc": val_report.auc_roc,
+                        "best_val_macro_f1": val_report.macro_f1,
+                        "best_val_ece": val_report.ece,
+                        "best_val_fpr": val_report.fpr,
+                        "best_val_tpr": val_report.tpr,
+                        "best_val_threshold": val_report.threshold,
+                        "config_hash": config_hash,
+                        "parent_hash": parent_hash,
+                        "checkpoint_path": ckpt_path,
+                    }
+                )
+
+            if run_test:
+                test_losses, test_report, test_preds = trainer.evaluate(
+                    loaders["test"],
+                    threshold=val_report.threshold,
+                    run_bootstrap=True,
+                    seed=seed,
+                )
+                (trainer.outputs_dir / f"test_report_seed{seed}.json").write_text(
+                    json.dumps(test_report.to_dict(), indent=2),
+                    encoding="utf-8",
+                )
+                test_preds.to_csv(trainer.outputs_dir / f"test_predictions_seed{seed}.csv", index=False)
+                seed_summary["test_losses"] = test_losses
+                seed_summary["test_report"] = test_report.to_dict()
+
+            results.append(seed_summary)
+    finally:
+        if wandb_mod is not None and wandb_run is not None:
+            wandb_mod.finish()
+
+    return {"config_hash": config_hash, "seeds": results}
 
 
 def main() -> None:
@@ -481,6 +583,15 @@ def main() -> None:
     parser.add_argument("--eval-test", action="store_true", help="Evaluate frozen best checkpoint on test split.")
     parser.add_argument("--seed", type=int, default=None, help="Override seed(s) in config.")
     parser.add_argument("--device", default=None, help="Override device (auto | cuda | cpu).")
+    parser.add_argument("--use-wandb", dest="use_wandb", action="store_true", default=False, help="Enable W&B logging.")
+    parser.add_argument("--no-wandb", dest="use_wandb", action="store_false", help="Disable W&B logging.")
+    parser.add_argument("--wandb-entity", default=DEFAULT_WANDB_ENTITY, help="W&B entity name.")
+    parser.add_argument("--wandb-project", default=DEFAULT_WANDB_PROJECT, help="W&B project name.")
+    parser.add_argument("--round", dest="round_name", default=None, help="Experiment round tag (e.g., round-0).")
+    parser.add_argument("--owner", default=None, help="Teammate/owner tag (e.g., youssef).")
+    parser.add_argument("--parent-hash", default="root-baseline", help="Parent config hash for lineage.")
+    parser.add_argument("--hypothesis", default="", help="Short description of what this run tests.")
+    parser.add_argument("--force-duplicate", action="store_true", help="Bypass W&B duplicate-run check.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -489,6 +600,14 @@ def main() -> None:
         eval_test=args.eval_test,
         seed_override=args.seed,
         device_override=args.device,
+        use_wandb=args.use_wandb,
+        wandb_entity=args.wandb_entity,
+        wandb_project=args.wandb_project,
+        round_name=args.round_name,
+        owner=args.owner,
+        parent_hash=args.parent_hash,
+        hypothesis=args.hypothesis,
+        force_duplicate=args.force_duplicate,
     )
     print(json.dumps(summary, indent=2))
 
