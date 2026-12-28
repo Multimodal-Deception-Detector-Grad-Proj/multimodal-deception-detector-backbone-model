@@ -23,11 +23,13 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from src.common.experiment_registry import (
+    DEFAULT_HF_ORG,
     DEFAULT_WANDB_ENTITY,
     DEFAULT_WANDB_PROJECT,
     build_resolved_config,
     check_duplicate_wandb_run,
     compute_config_hash,
+    push_run_to_hf,
     sanitize_run_name,
 )
 
@@ -69,6 +71,7 @@ def build_criterion(
         label_smoothing=float(loss_cfg.get("label_smoothing", 0.05)),
         apply_smoothing_to_aux=bool(loss_cfg.get("apply_smoothing_to_aux", True)),
         pos_weight=pos_weight,
+        aux_weights=loss_cfg.get("aux_weights"),
     )
 
 
@@ -322,6 +325,8 @@ class FusionTrainer:
         val_loader: DataLoader,
         seed: int = 42,
         wandb_run: Any = None,
+        wandb_step_offset: int = 0,
+        wandb_prefix: str = "",
     ) -> pd.DataFrame:
         bad_epochs = 0
         self.history = []
@@ -356,28 +361,29 @@ class FusionTrainer:
             self.history.append(row)
 
             if wandb_run is not None:
+                p = wandb_prefix
                 log_payload: Dict[str, Any] = {
-                    "epoch": epoch,
-                    "train/total_loss": tr_losses["total_loss"],
-                    "train/main_loss": tr_losses["main_loss"],
-                    "train/aux_visual": tr_losses["aux_visual"],
-                    "train/aux_audio": tr_losses["aux_audio"],
-                    "train/aux_text": tr_losses["aux_text"],
-                    "train/conflict_loss": tr_losses["conflict_loss"],
-                    "train/lr": float(self.optimizer.param_groups[0]["lr"]),
-                    "val/loss": va_losses["total_loss"],
-                    "val/auc_roc": val_report.auc_roc,
-                    "val/macro_f1": val_report.macro_f1,
-                    "val/fpr": val_report.fpr,
-                    "val/tpr": val_report.tpr,
-                    "val/ece": val_report.ece,
-                    "val/threshold": val_report.threshold,
+                    f"{p}epoch": epoch,
+                    f"{p}train/total_loss": tr_losses["total_loss"],
+                    f"{p}train/main_loss": tr_losses["main_loss"],
+                    f"{p}train/aux_visual": tr_losses["aux_visual"],
+                    f"{p}train/aux_audio": tr_losses["aux_audio"],
+                    f"{p}train/aux_text": tr_losses["aux_text"],
+                    f"{p}train/conflict_loss": tr_losses["conflict_loss"],
+                    f"{p}train/lr": float(self.optimizer.param_groups[0]["lr"]),
+                    f"{p}val/loss": va_losses["total_loss"],
+                    f"{p}val/auc_roc": val_report.auc_roc,
+                    f"{p}val/macro_f1": val_report.macro_f1,
+                    f"{p}val/fpr": val_report.fpr,
+                    f"{p}val/tpr": val_report.tpr,
+                    f"{p}val/ece": val_report.ece,
+                    f"{p}val/threshold": val_report.threshold,
                 }
                 if len(self.optimizer.param_groups) > 1:
-                    log_payload["train/backbone_lr"] = float(self.optimizer.param_groups[1]["lr"])
+                    log_payload[f"{p}train/backbone_lr"] = float(self.optimizer.param_groups[1]["lr"])
                 if "sync_gap" in va_losses:
-                    log_payload["val/sync_gap"] = va_losses["sync_gap"]
-                wandb_run.log(log_payload, step=epoch)
+                    log_payload[f"{p}val/sync_gap"] = va_losses["sync_gap"]
+                wandb_run.log(log_payload, step=wandb_step_offset + epoch)
 
             if score > self.best_score:
                 self.best_score = score
@@ -436,6 +442,46 @@ class FusionTrainer:
         return ckpt_path
 
 
+def aggregate_seed_summaries(
+    results: List[Dict[str, Any]],
+    selection_metric: str = "auc_roc",
+) -> Dict[str, Any]:
+    """Compute mean/std validation metrics across seeds and identify the best seed."""
+    if not results:
+        return {}
+
+    aucs = [float(r["val_report"]["auc_roc"]) for r in results]
+    f1s = [float(r["val_report"]["macro_f1"]) for r in results]
+    eces = [float(r["val_report"]["ece"]) for r in results]
+    epochs = [float(r["best_epoch"]) for r in results]
+
+    def _score(r: Dict[str, Any]) -> float:
+        val = float(r["val_report"].get(selection_metric, float("nan")))
+        if math.isnan(val):
+            return float(r["val_report"].get("macro_f1", float("-inf")))
+        return val
+
+    best_res = max(results, key=_score)
+    return {
+        "num_seeds": len(results),
+        "mean_val_auc_roc": float(np.nanmean(aucs)),
+        "std_val_auc_roc": float(np.nanstd(aucs)),
+        "mean_val_macro_f1": float(np.nanmean(f1s)),
+        "std_val_macro_f1": float(np.nanstd(f1s)),
+        "mean_val_ece": float(np.nanmean(eces)),
+        "std_val_ece": float(np.nanstd(eces)),
+        "mean_best_epoch": float(np.mean(epochs)),
+        "best_seed": best_res["seed"],
+        "best_epoch": best_res["best_epoch"],
+        "best_selection_metric": _score(best_res),
+        "selection_metric_name": selection_metric,
+        "best_val_auc_roc": float(best_res["val_report"]["auc_roc"]),
+        "best_val_macro_f1": float(best_res["val_report"]["macro_f1"]),
+        "best_val_ece": float(best_res["val_report"]["ece"]),
+        "checkpoint_path": best_res["checkpoint"],
+    }
+
+
 def run_from_config(
     config_or_path: Union[str, Path, Dict[str, Any]],
     *,
@@ -451,8 +497,16 @@ def run_from_config(
     parent_hash: str = "root-baseline",
     hypothesis: Optional[str] = None,
     force_duplicate: bool = False,
+    push_hf: bool = False,
+    hf_org: str = DEFAULT_HF_ORG,
+    hf_min_auc: Optional[float] = None,
+    hf_staging_dir: Union[str, Path] = "tmp/hf_staging",
+    keep_hf_staging: bool = False,
 ) -> Dict[str, Any]:
     """Run full YAML-configured multimodal training (and optional frozen test evaluation)."""
+    if push_hf and (not hf_org or not str(hf_org).strip()):
+        raise ValueError("--push-hf requires a non-empty Hugging Face org. Pass --hf-org or set HF_ORG.")
+
     cfg = copy.deepcopy(load_fusion_config(config_or_path))
     train_cfg = cfg.setdefault("train", {})
     eval_cfg = cfg.setdefault("eval", {})
@@ -474,6 +528,10 @@ def run_from_config(
     resolved_cfg.setdefault("train", {})["seeds"] = seeds
     config_hash = compute_config_hash(resolved_cfg)
 
+    config_stem = Path(config_or_path).stem if not isinstance(config_or_path, dict) else "dict"
+    name_parts = [p for p in (round_name, owner, config_stem, config_hash) if p]
+    run_name = sanitize_run_name("_".join(name_parts))
+
     wandb_mode = os.getenv("WANDB_MODE", "online").strip().lower()
     wandb_enabled = bool(use_wandb) and wandb_mode != "disabled"
     wandb_mod: Any = None
@@ -484,9 +542,6 @@ def run_from_config(
             check_duplicate_wandb_run(config_hash, wandb_entity, wandb_project, allow_retry_failed=True)
         import wandb as wandb_mod
 
-        config_stem = Path(config_or_path).stem if not isinstance(config_or_path, dict) else "dict"
-        name_parts = [p for p in (round_name, owner, config_stem, config_hash) if p]
-        run_name = sanitize_run_name("_".join(name_parts))
         tags = ["rounds-0-1", f"parent:{parent_hash}"]
         if round_name:
             tags.append(round_name)
@@ -508,6 +563,10 @@ def run_from_config(
         )
 
     results: List[Dict[str, Any]] = []
+    wandb_step_offset = 0
+    is_multi_seed = len(seeds) > 1
+    selection_metric = str(train_cfg.get("selection_metric", "auc_roc"))
+    aggregate: Dict[str, Any] = {}
     try:
         for seed in seeds:
             cfg_seed = copy.deepcopy(cfg)
@@ -519,7 +578,16 @@ def run_from_config(
             criterion = build_criterion(cfg_seed, train_dataset=datasets["train"])
 
             trainer = FusionTrainer(cfg_seed, model=model, criterion=criterion, root=root)
-            history_df = trainer.fit(loaders["train"], loaders["val"], seed=seed, wandb_run=wandb_run)
+            wandb_prefix = f"seed_{seed}/" if is_multi_seed else ""
+            history_df = trainer.fit(
+                loaders["train"],
+                loaders["val"],
+                seed=seed,
+                wandb_run=wandb_run,
+                wandb_step_offset=wandb_step_offset,
+                wandb_prefix=wandb_prefix,
+            )
+            wandb_step_offset += len(history_df)
 
             val_losses, val_report, val_preds = trainer.evaluate(
                 loaders["val"], tune_threshold=True, seed=seed
@@ -536,23 +604,41 @@ def run_from_config(
                 "history_rows": len(history_df),
             }
 
-            if wandb_run is not None:
-                wandb_run.summary.update(
-                    {
-                        "best_epoch": trainer.best_epoch,
-                        "best_selection_metric": trainer.best_score,
-                        "selection_metric_name": trainer.selection_metric,
-                        "best_val_auc_roc": val_report.auc_roc,
-                        "best_val_macro_f1": val_report.macro_f1,
-                        "best_val_ece": val_report.ece,
-                        "best_val_fpr": val_report.fpr,
-                        "best_val_tpr": val_report.tpr,
-                        "best_val_threshold": val_report.threshold,
-                        "config_hash": config_hash,
-                        "parent_hash": parent_hash,
-                        "checkpoint_path": ckpt_path,
-                    }
-                )
+            if push_hf:
+                best_auc = float(val_report.auc_roc)
+                if hf_min_auc is not None and (math.isnan(best_auc) or best_auc < float(hf_min_auc)):
+                    logger.info(
+                        "Skipping HF Hub upload: val_auc_roc=%.4f < hf_min_auc=%.4f.",
+                        best_auc,
+                        float(hf_min_auc),
+                    )
+                else:
+                    try:
+                        hf_repo_id = push_run_to_hf(
+                            hf_org=hf_org,
+                            run_name=run_name,
+                            config_hash=config_hash,
+                            parent_hash=parent_hash,
+                            hypothesis=hypothesis,
+                            resolved_cfg=resolved_cfg,
+                            val_metrics={"val_report": val_report.to_dict(), "val_losses": val_losses},
+                            wandb_url=getattr(wandb_run, "url", None) if wandb_run is not None else None,
+                            checkpoint_path=ckpt_path,
+                            staging_root=hf_staging_dir,
+                            private=True,
+                            cleanup_after_upload=not keep_hf_staging,
+                        )
+                        seed_summary["hf_repo_id"] = hf_repo_id
+                        if wandb_run is not None:
+                            wandb_run.summary["hf_repo_id"] = hf_repo_id
+                        logger.info("Uploaded fusion run to Hugging Face Hub: %s", hf_repo_id)
+                    except Exception as exc:
+                        logger.error(
+                            "Hugging Face Hub upload failed (%s: %s). Local checkpoint preserved at %s.",
+                            type(exc).__name__,
+                            exc,
+                            ckpt_path,
+                        )
 
             if run_test:
                 test_losses, test_report, test_preds = trainer.evaluate(
@@ -570,11 +656,21 @@ def run_from_config(
                 seed_summary["test_report"] = test_report.to_dict()
 
             results.append(seed_summary)
+
+        aggregate = aggregate_seed_summaries(results, selection_metric=selection_metric)
+        if wandb_run is not None and aggregate:
+            wandb_run.summary.update(
+                {
+                    **aggregate,
+                    "config_hash": config_hash,
+                    "parent_hash": parent_hash,
+                }
+            )
     finally:
         if wandb_mod is not None and wandb_run is not None:
             wandb_mod.finish()
 
-    return {"config_hash": config_hash, "seeds": results}
+    return {"config_hash": config_hash, "aggregate": aggregate, "seeds": results}
 
 
 def main() -> None:
@@ -592,6 +688,11 @@ def main() -> None:
     parser.add_argument("--parent-hash", default="root-baseline", help="Parent config hash for lineage.")
     parser.add_argument("--hypothesis", default="", help="Short description of what this run tests.")
     parser.add_argument("--force-duplicate", action="store_true", help="Bypass W&B duplicate-run check.")
+    parser.add_argument("--push-hf", action="store_true", default=False, help="Upload completed run to HF Hub.")
+    parser.add_argument("--hf-org", default=DEFAULT_HF_ORG, help="Hugging Face organization slug.")
+    parser.add_argument("--hf-min-auc", type=float, default=None, help="Only push to HF if best val AUC >= threshold.")
+    parser.add_argument("--hf-staging-dir", default="tmp/hf_staging", help="Local gitignored staging directory.")
+    parser.add_argument("--keep-hf-staging", action="store_true", default=False, help="Keep staging folder after upload.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -608,6 +709,11 @@ def main() -> None:
         parent_hash=args.parent_hash,
         hypothesis=args.hypothesis,
         force_duplicate=args.force_duplicate,
+        push_hf=args.push_hf,
+        hf_org=args.hf_org,
+        hf_min_auc=args.hf_min_auc,
+        hf_staging_dir=args.hf_staging_dir,
+        keep_hf_staging=args.keep_hf_staging,
     )
     print(json.dumps(summary, indent=2))
 

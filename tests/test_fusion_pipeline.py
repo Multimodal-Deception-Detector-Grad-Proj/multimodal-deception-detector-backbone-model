@@ -241,3 +241,49 @@ def test_end_to_end_fusion_training_from_yaml(tmp_path):
     test_report = json.loads((outputs_dir / "test_report_seed7.json").read_text(encoding="utf-8"))
     assert test_report["num_clips"] == 2
     assert test_report["num_subjects"] == 2
+
+
+def test_multi_seed_wandb_logging_monotonic_and_aggregate(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    cfg_path = _write_dummy_extracted_dataset(tmp_path)
+    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    cfg["train"]["seeds"] = [7, 11]
+    cfg["train"]["epochs"] = 2
+    cfg["train"]["patience"] = 2
+    cfg_path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+
+    logged_steps = []
+    logged_keys = []
+
+    class FakeWandbRun:
+        def __init__(self):
+            self.url = "https://wandb.ai/org/proj/runs/fake"
+            self.summary = {}
+
+        def log(self, payload, step=None):
+            logged_steps.append(step)
+            logged_keys.append(set(payload.keys()))
+
+    fake_run = FakeWandbRun()
+    fake_wandb = types.SimpleNamespace(
+        init=lambda **kwargs: fake_run,
+        finish=lambda: None,
+    )
+    monkeypatch.setenv("WANDB_MODE", "offline")
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+
+    summary = run_from_config(cfg_path, use_wandb=True, force_duplicate=True, root=tmp_path)
+    assert len(summary["seeds"]) == 2
+    assert logged_steps == [1, 2, 3, 4]
+    assert all(a < b for a, b in zip(logged_steps, logged_steps[1:]))
+    assert any(k.startswith("seed_7/") for k in logged_keys[0])
+    assert any(k.startswith("seed_11/") for k in logged_keys[2])
+
+    agg = summary["aggregate"]
+    assert agg["num_seeds"] == 2
+    assert "mean_val_auc_roc" in agg and "std_val_auc_roc" in agg
+    assert "best_seed" in agg and "best_val_auc_roc" in agg
+    assert fake_run.summary["num_seeds"] == 2
+    assert fake_run.summary["mean_val_auc_roc"] == agg["mean_val_auc_roc"]

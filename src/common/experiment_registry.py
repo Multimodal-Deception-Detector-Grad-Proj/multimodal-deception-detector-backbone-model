@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import shutil
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
@@ -16,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WANDB_ENTITY = os.getenv("WANDB_ENTITY", "multimodal-deception-detector-backbone-model")
 DEFAULT_WANDB_PROJECT = os.getenv("WANDB_PROJECT", "multimodal-deception-detector-backbone-model")
+DEFAULT_HF_ORG = os.getenv("HF_ORG", "multimodal-deception-detector-backbone-mod")
 
 _FUSION_IGNORED_PATHS = (
     ("train", "device"),
@@ -152,3 +154,125 @@ def check_duplicate_wandb_run(
                 f"name={run.name!r}, state={run.state!r}, url={run.url}. "
                 "Pass --force-duplicate to override."
             )
+
+
+def check_duplicate_hf_repo(config_hash: str, hf_org: str) -> bool:
+    """Return True if `{hf_org}/mdd-fusion-{config_hash}` already exists on Hugging Face Hub."""
+    from huggingface_hub import HfApi
+
+    repo_id = f"{hf_org}/mdd-fusion-{config_hash}"
+    api = HfApi()
+    return bool(api.repo_exists(repo_id=repo_id, repo_type="model"))
+
+
+def _build_hf_model_card(
+    *,
+    run_name: str,
+    config_hash: str,
+    parent_hash: Optional[str],
+    hypothesis: Optional[str],
+    resolved_cfg: Dict[str, Any],
+    val_metrics: Dict[str, Any],
+    wandb_url: Optional[str],
+    private: bool,
+) -> str:
+    frontmatter = {
+        "library_name": "pytorch",
+        "tags": [
+            "multimodal-deception-detection",
+            "dolos",
+            "fusion",
+            f"config-hash-{config_hash}",
+        ],
+        "private": bool(private),
+    }
+    fm_yaml = yaml.safe_dump(frontmatter, sort_keys=False).strip()
+    metrics_yaml = yaml.safe_dump(val_metrics, sort_keys=False).strip()
+    cfg_yaml = yaml.safe_dump(resolved_cfg, sort_keys=False).strip()
+
+    lines = [
+        "---",
+        fm_yaml,
+        "---",
+        "",
+        f"# {run_name}",
+        "",
+        "## Experiment Metadata",
+        f"- **config_hash:** `{config_hash}`",
+        f"- **parent_hash:** `{parent_hash or 'none'}`",
+        f"- **hypothesis:** {hypothesis or 'N/A'}",
+        f"- **W&B Run:** {wandb_url or 'N/A'}",
+        "",
+        "## Validation Metrics",
+        "```yaml",
+        metrics_yaml,
+        "```",
+        "",
+        "## Resolved Configuration",
+        "```yaml",
+        cfg_yaml,
+        "```",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def push_run_to_hf(
+    *,
+    hf_org: str,
+    run_name: str,
+    config_hash: str,
+    parent_hash: Optional[str],
+    hypothesis: Optional[str],
+    resolved_cfg: Dict[str, Any],
+    val_metrics: Dict[str, Any],
+    wandb_url: Optional[str],
+    checkpoint_path: Union[str, Path],
+    staging_root: Union[str, Path] = "tmp/hf_staging",
+    private: bool = True,
+    cleanup_after_upload: bool = True,
+) -> str:
+    """Stage checkpoint + metadata + model card and upload to a private Hugging Face Hub model repo."""
+    if not hf_org or not str(hf_org).strip():
+        raise ValueError("hf_org is empty. Pass --hf-org or set the HF_ORG environment variable.")
+
+    from huggingface_hub import HfApi
+
+    ckpt = Path(checkpoint_path)
+    if not ckpt.is_file():
+        raise FileNotFoundError(f"Checkpoint not found for HF upload: {ckpt}")
+
+    safe_run = sanitize_run_name(run_name)
+    stage_dir = Path(staging_root) / f"{safe_run}_{config_hash}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    repo_id = f"{hf_org.strip()}/mdd-fusion-{config_hash}"
+
+    try:
+        shutil.copy2(ckpt, stage_dir / ckpt.name)
+        (stage_dir / "config_resolved.yaml").write_text(
+            yaml.safe_dump(resolved_cfg, sort_keys=False),
+            encoding="utf-8",
+        )
+        (stage_dir / "val_metrics.json").write_text(
+            json.dumps(val_metrics, indent=2, default=str),
+            encoding="utf-8",
+        )
+        model_card = _build_hf_model_card(
+            run_name=run_name,
+            config_hash=config_hash,
+            parent_hash=parent_hash,
+            hypothesis=hypothesis,
+            resolved_cfg=resolved_cfg,
+            val_metrics=val_metrics,
+            wandb_url=wandb_url,
+            private=private,
+        )
+        (stage_dir / "README.md").write_text(model_card, encoding="utf-8")
+
+        api = HfApi()
+        api.create_repo(repo_id=repo_id, repo_type="model", private=private, exist_ok=True)
+        api.upload_folder(folder_path=str(stage_dir), repo_id=repo_id, repo_type="model")
+        return repo_id
+    finally:
+        if cleanup_after_upload and stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)

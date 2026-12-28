@@ -17,13 +17,13 @@ model:
   d_txt: 768
   d_model: 128
   conv_kernel_size: 3
-  p_drop: 0.2
+  p_drop: 0.4
   use_softmax_gate: true
   use_interaction: true
   k_padding: 2
   use_span_qkv: false
   use_attentive_pool: true
-  classifier_dropout: 0.2
+  classifier_dropout: 0.4
   conflict_d_share: 64
   conflict_temperature: 0.07
   conflict_min_shift: 30
@@ -41,12 +41,16 @@ model:
     visual: projector
     text: projector
   projector:
-    dropout: 0.1
+    dropout: 0.4
   temporal_conv:
     kernel_size: 3
 
 loss:
   lambda_aux: 0.3
+  aux_weights:
+    visual: 1.0
+    audio: 1.0
+    text: 0.1
   lambda_conflict: 0.0
   label_smoothing: 0.05
   apply_smoothing_to_aux: true
@@ -54,14 +58,14 @@ loss:
 
 train:
   seed: 42
-  seeds: [42]
+  seeds: [42, 123, 7]
   device: auto
   batch_size: 32
   num_workers: 0
   epochs: 50
   patience: 10
-  lr: 3.0e-4
-  weight_decay: 1.0e-2
+  lr: 1.0e-4
+  weight_decay: 5.0e-2
   grad_clip: 1.0
   amp: true
   selection_metric: auc_roc
@@ -70,7 +74,7 @@ train:
   audio_checkpoint: null
   visual_checkpoint: null
   freeze_backbones_epochs: 0
-  backbone_lr_scale: 0.1
+  backbone_lr_scale: 1.0
 
 eval:
   aggregation_mode: prob_mean
