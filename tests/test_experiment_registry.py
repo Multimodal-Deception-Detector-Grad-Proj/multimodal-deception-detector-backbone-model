@@ -3,13 +3,17 @@ from __future__ import annotations
 
 import copy
 from pathlib import Path
+import sys
+import types
 
 import yaml
 
 from src.common.experiment_registry import (
     build_resolved_config,
+    check_duplicate_hf_repo,
     check_duplicate_wandb_run,
     compute_config_hash,
+    push_run_to_hf,
 )
 
 
@@ -114,3 +118,55 @@ def test_duplicate_check_skips_when_offline_or_disabled(monkeypatch):
     for mode in ("offline", "disabled"):
         monkeypatch.setenv("WANDB_MODE", mode)
         check_duplicate_wandb_run("abc1234567", "ent", "proj")
+
+
+def test_push_run_to_hf_stages_files_and_cleans_up(tmp_path: Path, monkeypatch):
+    ckpt = tmp_path / "fusion_seed42.pt"
+    ckpt.write_bytes(b"fake-checkpoint")
+    staging_root = tmp_path / "tmp" / "hf_staging"
+
+    recorded = {}
+
+    class FakeHfApi:
+        def create_repo(self, repo_id, repo_type, private, exist_ok):
+            recorded["create_repo"] = (repo_id, repo_type, private, exist_ok)
+
+        def upload_folder(self, folder_path, repo_id, repo_type):
+            folder = Path(folder_path)
+            recorded["stage_dir"] = folder
+            recorded["files"] = sorted(p.name for p in folder.iterdir())
+            recorded["readme"] = (folder / "README.md").read_text(encoding="utf-8")
+            recorded["repo_id"] = repo_id
+            recorded["repo_type"] = repo_type
+
+        def repo_exists(self, repo_id, repo_type):
+            return repo_id == "my-org/mdd-fusion-abc1234567" and repo_type == "model"
+
+    fake_mod = types.SimpleNamespace(HfApi=FakeHfApi)
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_mod)
+
+    repo_id = push_run_to_hf(
+        hf_org="my-org",
+        run_name="round-0_youssef_r0_baseline_abc1234567",
+        config_hash="abc1234567",
+        parent_hash="root-baseline",
+        hypothesis="Baseline fusion run",
+        resolved_cfg={"model": {"use_interaction": True}},
+        val_metrics={"auc_roc": 0.72},
+        wandb_url="https://wandb.ai/org/proj/runs/xyz",
+        checkpoint_path=ckpt,
+        staging_root=staging_root,
+        private=True,
+        cleanup_after_upload=True,
+    )
+
+    assert repo_id == "my-org/mdd-fusion-abc1234567"
+    assert recorded["create_repo"] == ("my-org/mdd-fusion-abc1234567", "model", True, True)
+    assert recorded["files"] == ["README.md", "config_resolved.yaml", "fusion_seed42.pt", "val_metrics.json"]
+    assert "abc1234567" in recorded["readme"]
+    assert "https://wandb.ai/org/proj/runs/xyz" in recorded["readme"]
+    assert "use_interaction: true" in recorded["readme"]
+    assert not recorded["stage_dir"].exists()
+
+    assert check_duplicate_hf_repo("abc1234567", "my-org") is True
+    assert check_duplicate_hf_repo("0000000000", "my-org") is False

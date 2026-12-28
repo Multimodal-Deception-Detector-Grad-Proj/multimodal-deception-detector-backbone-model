@@ -23,11 +23,13 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from src.common.experiment_registry import (
+    DEFAULT_HF_ORG,
     DEFAULT_WANDB_ENTITY,
     DEFAULT_WANDB_PROJECT,
     build_resolved_config,
     check_duplicate_wandb_run,
     compute_config_hash,
+    push_run_to_hf,
     sanitize_run_name,
 )
 
@@ -451,8 +453,16 @@ def run_from_config(
     parent_hash: str = "root-baseline",
     hypothesis: Optional[str] = None,
     force_duplicate: bool = False,
+    push_hf: bool = False,
+    hf_org: str = DEFAULT_HF_ORG,
+    hf_min_auc: Optional[float] = None,
+    hf_staging_dir: Union[str, Path] = "tmp/hf_staging",
+    keep_hf_staging: bool = False,
 ) -> Dict[str, Any]:
     """Run full YAML-configured multimodal training (and optional frozen test evaluation)."""
+    if push_hf and (not hf_org or not str(hf_org).strip()):
+        raise ValueError("--push-hf requires a non-empty Hugging Face org. Pass --hf-org or set HF_ORG.")
+
     cfg = copy.deepcopy(load_fusion_config(config_or_path))
     train_cfg = cfg.setdefault("train", {})
     eval_cfg = cfg.setdefault("eval", {})
@@ -474,6 +484,10 @@ def run_from_config(
     resolved_cfg.setdefault("train", {})["seeds"] = seeds
     config_hash = compute_config_hash(resolved_cfg)
 
+    config_stem = Path(config_or_path).stem if not isinstance(config_or_path, dict) else "dict"
+    name_parts = [p for p in (round_name, owner, config_stem, config_hash) if p]
+    run_name = sanitize_run_name("_".join(name_parts))
+
     wandb_mode = os.getenv("WANDB_MODE", "online").strip().lower()
     wandb_enabled = bool(use_wandb) and wandb_mode != "disabled"
     wandb_mod: Any = None
@@ -484,9 +498,6 @@ def run_from_config(
             check_duplicate_wandb_run(config_hash, wandb_entity, wandb_project, allow_retry_failed=True)
         import wandb as wandb_mod
 
-        config_stem = Path(config_or_path).stem if not isinstance(config_or_path, dict) else "dict"
-        name_parts = [p for p in (round_name, owner, config_stem, config_hash) if p]
-        run_name = sanitize_run_name("_".join(name_parts))
         tags = ["rounds-0-1", f"parent:{parent_hash}"]
         if round_name:
             tags.append(round_name)
@@ -554,6 +565,42 @@ def run_from_config(
                     }
                 )
 
+            if push_hf:
+                best_auc = float(val_report.auc_roc)
+                if hf_min_auc is not None and (math.isnan(best_auc) or best_auc < float(hf_min_auc)):
+                    logger.info(
+                        "Skipping HF Hub upload: val_auc_roc=%.4f < hf_min_auc=%.4f.",
+                        best_auc,
+                        float(hf_min_auc),
+                    )
+                else:
+                    try:
+                        hf_repo_id = push_run_to_hf(
+                            hf_org=hf_org,
+                            run_name=run_name,
+                            config_hash=config_hash,
+                            parent_hash=parent_hash,
+                            hypothesis=hypothesis,
+                            resolved_cfg=resolved_cfg,
+                            val_metrics={"val_report": val_report.to_dict(), "val_losses": val_losses},
+                            wandb_url=getattr(wandb_run, "url", None) if wandb_run is not None else None,
+                            checkpoint_path=ckpt_path,
+                            staging_root=hf_staging_dir,
+                            private=True,
+                            cleanup_after_upload=not keep_hf_staging,
+                        )
+                        seed_summary["hf_repo_id"] = hf_repo_id
+                        if wandb_run is not None:
+                            wandb_run.summary["hf_repo_id"] = hf_repo_id
+                        logger.info("Uploaded fusion run to Hugging Face Hub: %s", hf_repo_id)
+                    except Exception as exc:
+                        logger.error(
+                            "Hugging Face Hub upload failed (%s: %s). Local checkpoint preserved at %s.",
+                            type(exc).__name__,
+                            exc,
+                            ckpt_path,
+                        )
+
             if run_test:
                 test_losses, test_report, test_preds = trainer.evaluate(
                     loaders["test"],
@@ -592,6 +639,11 @@ def main() -> None:
     parser.add_argument("--parent-hash", default="root-baseline", help="Parent config hash for lineage.")
     parser.add_argument("--hypothesis", default="", help="Short description of what this run tests.")
     parser.add_argument("--force-duplicate", action="store_true", help="Bypass W&B duplicate-run check.")
+    parser.add_argument("--push-hf", action="store_true", default=False, help="Upload completed run to HF Hub.")
+    parser.add_argument("--hf-org", default=DEFAULT_HF_ORG, help="Hugging Face organization slug.")
+    parser.add_argument("--hf-min-auc", type=float, default=None, help="Only push to HF if best val AUC >= threshold.")
+    parser.add_argument("--hf-staging-dir", default="tmp/hf_staging", help="Local gitignored staging directory.")
+    parser.add_argument("--keep-hf-staging", action="store_true", default=False, help="Keep staging folder after upload.")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -608,6 +660,11 @@ def main() -> None:
         parent_hash=args.parent_hash,
         hypothesis=args.hypothesis,
         force_duplicate=args.force_duplicate,
+        push_hf=args.push_hf,
+        hf_org=args.hf_org,
+        hf_min_auc=args.hf_min_auc,
+        hf_staging_dir=args.hf_staging_dir,
+        keep_hf_staging=args.keep_hf_staging,
     )
     print(json.dumps(summary, indent=2))
 
