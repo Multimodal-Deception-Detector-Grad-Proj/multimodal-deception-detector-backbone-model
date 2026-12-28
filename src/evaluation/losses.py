@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -33,6 +33,7 @@ class MultimodalDeceptionLoss(nn.Module):
         label_smoothing: float = 0.05,
         apply_smoothing_to_aux: bool = True,
         pos_weight: Optional[torch.Tensor] = None,
+        aux_weights: Optional[Dict[str, float]] = None,
     ):
         super().__init__()
         assert 0.0 <= label_smoothing < 1.0, "label_smoothing must be in [0.0, 1.0)."
@@ -40,6 +41,17 @@ class MultimodalDeceptionLoss(nn.Module):
         self.lambda_conflict = lambda_conflict
         self.label_smoothing = label_smoothing
         self.apply_smoothing_to_aux = apply_smoothing_to_aux
+
+        resolved_aux_weights: Dict[str, float] = {}
+        for mod_name, _ in self.MODALITY_INDEX:
+            raw_w = 1.0 if aux_weights is None else aux_weights.get(mod_name, 1.0)
+            if isinstance(raw_w, bool) or not isinstance(raw_w, (int, float)):
+                raise ValueError(f"aux_weights[{mod_name!r}] must be a non-negative number, got {raw_w!r}")
+            w = float(raw_w)
+            if w < 0.0:
+                raise ValueError(f"aux_weights[{mod_name!r}] must be non-negative, got {w!r}")
+            resolved_aux_weights[mod_name] = w
+        self.aux_weights = resolved_aux_weights
 
         if pos_weight is not None:
             self.register_buffer("pos_weight", pos_weight.float())
@@ -87,7 +99,7 @@ class MultimodalDeceptionLoss(nn.Module):
             mod_loss = (per_sample_bce * valid_mask).sum() / valid_count
 
             aux_losses[mod_name] = mod_loss
-            aux_sum = aux_sum + mod_loss
+            aux_sum = aux_sum + (self.aux_weights[mod_name] * mod_loss)
 
         # 3. Block 10 self-supervised AV synchrony loss (trains ConflictHead projections)
         conflict_loss = torch.zeros_like(main_loss)

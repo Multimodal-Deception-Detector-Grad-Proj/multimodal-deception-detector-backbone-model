@@ -71,6 +71,7 @@ def build_criterion(
         label_smoothing=float(loss_cfg.get("label_smoothing", 0.05)),
         apply_smoothing_to_aux=bool(loss_cfg.get("apply_smoothing_to_aux", True)),
         pos_weight=pos_weight,
+        aux_weights=loss_cfg.get("aux_weights"),
     )
 
 
@@ -324,6 +325,8 @@ class FusionTrainer:
         val_loader: DataLoader,
         seed: int = 42,
         wandb_run: Any = None,
+        wandb_step_offset: int = 0,
+        wandb_prefix: str = "",
     ) -> pd.DataFrame:
         bad_epochs = 0
         self.history = []
@@ -358,28 +361,29 @@ class FusionTrainer:
             self.history.append(row)
 
             if wandb_run is not None:
+                p = wandb_prefix
                 log_payload: Dict[str, Any] = {
-                    "epoch": epoch,
-                    "train/total_loss": tr_losses["total_loss"],
-                    "train/main_loss": tr_losses["main_loss"],
-                    "train/aux_visual": tr_losses["aux_visual"],
-                    "train/aux_audio": tr_losses["aux_audio"],
-                    "train/aux_text": tr_losses["aux_text"],
-                    "train/conflict_loss": tr_losses["conflict_loss"],
-                    "train/lr": float(self.optimizer.param_groups[0]["lr"]),
-                    "val/loss": va_losses["total_loss"],
-                    "val/auc_roc": val_report.auc_roc,
-                    "val/macro_f1": val_report.macro_f1,
-                    "val/fpr": val_report.fpr,
-                    "val/tpr": val_report.tpr,
-                    "val/ece": val_report.ece,
-                    "val/threshold": val_report.threshold,
+                    f"{p}epoch": epoch,
+                    f"{p}train/total_loss": tr_losses["total_loss"],
+                    f"{p}train/main_loss": tr_losses["main_loss"],
+                    f"{p}train/aux_visual": tr_losses["aux_visual"],
+                    f"{p}train/aux_audio": tr_losses["aux_audio"],
+                    f"{p}train/aux_text": tr_losses["aux_text"],
+                    f"{p}train/conflict_loss": tr_losses["conflict_loss"],
+                    f"{p}train/lr": float(self.optimizer.param_groups[0]["lr"]),
+                    f"{p}val/loss": va_losses["total_loss"],
+                    f"{p}val/auc_roc": val_report.auc_roc,
+                    f"{p}val/macro_f1": val_report.macro_f1,
+                    f"{p}val/fpr": val_report.fpr,
+                    f"{p}val/tpr": val_report.tpr,
+                    f"{p}val/ece": val_report.ece,
+                    f"{p}val/threshold": val_report.threshold,
                 }
                 if len(self.optimizer.param_groups) > 1:
-                    log_payload["train/backbone_lr"] = float(self.optimizer.param_groups[1]["lr"])
+                    log_payload[f"{p}train/backbone_lr"] = float(self.optimizer.param_groups[1]["lr"])
                 if "sync_gap" in va_losses:
-                    log_payload["val/sync_gap"] = va_losses["sync_gap"]
-                wandb_run.log(log_payload, step=epoch)
+                    log_payload[f"{p}val/sync_gap"] = va_losses["sync_gap"]
+                wandb_run.log(log_payload, step=wandb_step_offset + epoch)
 
             if score > self.best_score:
                 self.best_score = score
@@ -436,6 +440,46 @@ class FusionTrainer:
                 encoding="utf-8",
             )
         return ckpt_path
+
+
+def aggregate_seed_summaries(
+    results: List[Dict[str, Any]],
+    selection_metric: str = "auc_roc",
+) -> Dict[str, Any]:
+    """Compute mean/std validation metrics across seeds and identify the best seed."""
+    if not results:
+        return {}
+
+    aucs = [float(r["val_report"]["auc_roc"]) for r in results]
+    f1s = [float(r["val_report"]["macro_f1"]) for r in results]
+    eces = [float(r["val_report"]["ece"]) for r in results]
+    epochs = [float(r["best_epoch"]) for r in results]
+
+    def _score(r: Dict[str, Any]) -> float:
+        val = float(r["val_report"].get(selection_metric, float("nan")))
+        if math.isnan(val):
+            return float(r["val_report"].get("macro_f1", float("-inf")))
+        return val
+
+    best_res = max(results, key=_score)
+    return {
+        "num_seeds": len(results),
+        "mean_val_auc_roc": float(np.nanmean(aucs)),
+        "std_val_auc_roc": float(np.nanstd(aucs)),
+        "mean_val_macro_f1": float(np.nanmean(f1s)),
+        "std_val_macro_f1": float(np.nanstd(f1s)),
+        "mean_val_ece": float(np.nanmean(eces)),
+        "std_val_ece": float(np.nanstd(eces)),
+        "mean_best_epoch": float(np.mean(epochs)),
+        "best_seed": best_res["seed"],
+        "best_epoch": best_res["best_epoch"],
+        "best_selection_metric": _score(best_res),
+        "selection_metric_name": selection_metric,
+        "best_val_auc_roc": float(best_res["val_report"]["auc_roc"]),
+        "best_val_macro_f1": float(best_res["val_report"]["macro_f1"]),
+        "best_val_ece": float(best_res["val_report"]["ece"]),
+        "checkpoint_path": best_res["checkpoint"],
+    }
 
 
 def run_from_config(
@@ -519,6 +563,10 @@ def run_from_config(
         )
 
     results: List[Dict[str, Any]] = []
+    wandb_step_offset = 0
+    is_multi_seed = len(seeds) > 1
+    selection_metric = str(train_cfg.get("selection_metric", "auc_roc"))
+    aggregate: Dict[str, Any] = {}
     try:
         for seed in seeds:
             cfg_seed = copy.deepcopy(cfg)
@@ -530,7 +578,16 @@ def run_from_config(
             criterion = build_criterion(cfg_seed, train_dataset=datasets["train"])
 
             trainer = FusionTrainer(cfg_seed, model=model, criterion=criterion, root=root)
-            history_df = trainer.fit(loaders["train"], loaders["val"], seed=seed, wandb_run=wandb_run)
+            wandb_prefix = f"seed_{seed}/" if is_multi_seed else ""
+            history_df = trainer.fit(
+                loaders["train"],
+                loaders["val"],
+                seed=seed,
+                wandb_run=wandb_run,
+                wandb_step_offset=wandb_step_offset,
+                wandb_prefix=wandb_prefix,
+            )
+            wandb_step_offset += len(history_df)
 
             val_losses, val_report, val_preds = trainer.evaluate(
                 loaders["val"], tune_threshold=True, seed=seed
@@ -546,24 +603,6 @@ def run_from_config(
                 "val_report": val_report.to_dict(),
                 "history_rows": len(history_df),
             }
-
-            if wandb_run is not None:
-                wandb_run.summary.update(
-                    {
-                        "best_epoch": trainer.best_epoch,
-                        "best_selection_metric": trainer.best_score,
-                        "selection_metric_name": trainer.selection_metric,
-                        "best_val_auc_roc": val_report.auc_roc,
-                        "best_val_macro_f1": val_report.macro_f1,
-                        "best_val_ece": val_report.ece,
-                        "best_val_fpr": val_report.fpr,
-                        "best_val_tpr": val_report.tpr,
-                        "best_val_threshold": val_report.threshold,
-                        "config_hash": config_hash,
-                        "parent_hash": parent_hash,
-                        "checkpoint_path": ckpt_path,
-                    }
-                )
 
             if push_hf:
                 best_auc = float(val_report.auc_roc)
@@ -617,11 +656,21 @@ def run_from_config(
                 seed_summary["test_report"] = test_report.to_dict()
 
             results.append(seed_summary)
+
+        aggregate = aggregate_seed_summaries(results, selection_metric=selection_metric)
+        if wandb_run is not None and aggregate:
+            wandb_run.summary.update(
+                {
+                    **aggregate,
+                    "config_hash": config_hash,
+                    "parent_hash": parent_hash,
+                }
+            )
     finally:
         if wandb_mod is not None and wandb_run is not None:
             wandb_mod.finish()
 
-    return {"config_hash": config_hash, "seeds": results}
+    return {"config_hash": config_hash, "aggregate": aggregate, "seeds": results}
 
 
 def main() -> None:
